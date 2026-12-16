@@ -1,0 +1,17 @@
+# 运行时数据（个人书库、进度、服务地址、备份）
+data/
+
+# 运行时状态与日志
+run/
+logs/
+
+# 临时产物
+__pycache__/
+*.pyc
+.DS_Store
+screenshots/
+
+# pack.sh 生成的发布包
+dist/
+
+.idea/
