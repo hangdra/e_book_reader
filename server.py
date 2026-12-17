@@ -5150,11 +5150,11 @@ class Library:
     def _resolve_synth_book(self, job: dict, book: dict, base: str, identity: dict) -> dict:
         """合成前找到（或登记出）服务端那本"同一本书"，返回 {book_id, md5}。"""
         ctx = job.get("synth") if isinstance(job.get("synth"), dict) else {}
-        if ctx.get("book_id") and ctx.get("md5"):
-            return {"book_id": str(ctx["book_id"]), "md5": str(ctx["md5"])}
         book_md5 = str(identity.get("book_md5") or "")
         local_md5s = [str(row.get("md5") or "") for row in identity.get("chapters") or []]
 
+        # 每次都按内容 md5 重新找服务端那本书：任务中断/恢复后服务端的登记可能
+        # 已被删除或换成另一本同内容的书，沿用旧的 ctx.book_id 会把同一本书再登记一遍。
         found = self._remote_book_by_md5(base, book_md5) if book_md5 else None
         if found:
             candidate = found.get("book") or {}
@@ -5175,6 +5175,9 @@ class Library:
                 job["synth"] = result
                 self._remember_remote_book(book, base, result)
                 return result
+        elif not book_md5 and ctx.get("book_id") and ctx.get("md5"):
+            # 没有内容 md5 时只能沿用已有上下文
+            return {"book_id": str(ctx["book_id"]), "md5": str(ctx["md5"])}
 
         built = self._load_content(book)
         book_id = str(identity.get("book_id_candidate") or built.get("book_id") or "")
@@ -5183,13 +5186,14 @@ class Library:
         status = self._remote_register_book(
             base, book_id, str(book.get("name") or ""), built["chapters"]
         )
+        remote_book_id = str(status.get("book_id") or book_id)
         remote_md5 = str(status.get("md5") or book_md5)
         if remote_md5 != book_md5:
             LOG.warning(
                 "服务端登记后的 book_md5 与本地不一致（%s != %s），以服务端为准",
                 remote_md5, book_md5,
             )
-        result = {"book_id": book_id, "md5": remote_md5, "registered": True}
+        result = {"book_id": remote_book_id, "md5": remote_md5, "registered": True}
         job["synth"] = result
         self._remember_remote_book(book, base, result)
         return result
@@ -5726,6 +5730,51 @@ class Library:
         voice_state["finished_at"] = now_iso()
         self._refresh_progress(job)
 
+    @staticmethod
+    def _synth_progress_fields(info: dict | None) -> dict:
+        """把朗读服务任务的统计字段透传给批量合成页（与朗读服务 /batch 一致）。"""
+        info = info if isinstance(info, dict) else {}
+        batch = info.get("batch")
+        batch = batch if isinstance(batch, dict) else None
+        task_chars_total = as_int(info.get("task_chars_total"), -1)
+        if task_chars_total < 0:
+            task_chars_total = as_int(info.get("pending_chars"), 0)
+        task_sentences_total = as_int(info.get("task_sentences_total"), -1)
+        if task_sentences_total < 0:
+            task_sentences_total = as_int(info.get("pending_sentences"), 0)
+        rtf_audio_ms = as_int(info.get("rtf_audio_ms"), 0)
+        return {
+            "task_chars_done": as_int(info.get("task_chars_done"), 0),
+            "task_chars_total": task_chars_total,
+            "task_sentences_done": as_int(info.get("task_sentences_done"), 0),
+            "task_sentences_total": task_sentences_total,
+            "pending_chars": as_int(info.get("pending_chars"), 0),
+            "pending_sentences": as_int(info.get("pending_sentences"), 0),
+            "total_sentences": as_int(info.get("total_sentences"), 0),
+            "done_sentences": as_int(info.get("done_sentences"), 0),
+            "batch": (
+                {
+                    "done": as_int(batch.get("done"), 0),
+                    "total": as_int(batch.get("total"), 0),
+                    "chunks": as_int(batch.get("chunks"), 0),
+                }
+                if batch else None
+            ),
+            "synth_batches_done": as_int(info.get("synth_batches_done"), 0),
+            "synth_batches_total": as_int(info.get("synth_batches_total"), 0),
+            "intermediate_chars": as_int(info.get("intermediate_chars"), 0),
+            "intermediate_sentences": as_int(info.get("intermediate_sentences"), 0),
+            "intermediate_chunks": as_int(info.get("intermediate_chunks"), 0),
+            "rtf_synth_ms": as_int(info.get("rtf_synth_ms"), 0),
+            "rtf_audio_ms": rtf_audio_ms,
+            "rtf": (
+                round(as_int(info.get("rtf_synth_ms"), 0) / rtf_audio_ms, 4)
+                if rtf_audio_ms > 0 else None
+            ),
+            "saved_chars": as_int(info.get("saved_chars"), 0),
+            "saved_sentences": as_int(info.get("saved_sentences"), 0),
+        }
+
     def _synth_voice(self, job_id: str, job: dict, book: dict, base: str,
                      identity: dict, voice_state: dict) -> None:
         context = self._resolve_synth_book(job, book, base, identity)
@@ -5921,6 +5970,7 @@ class Library:
                 "pause_stop_sent": False,
                 "stopped_for_pause": False,
             }
+            voice_state["synth"].update(self._synth_progress_fields(job_info or {}))
             deadline = time.time() + TTS_SYNTH_MAX_WAIT
             collect_interval = max(5.0, TTS_SYNTH_POLL_SEC * 3)
             last_collect_at = 0.0
@@ -5998,6 +6048,7 @@ class Library:
                             "current_chunk": chunk_index,
                         }
                     )
+                    synth.update(self._synth_progress_fields(info))
                     self._refresh_progress(job)
                     self._job_update(
                         job_id,

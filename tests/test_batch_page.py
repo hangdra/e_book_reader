@@ -28,13 +28,18 @@ class BatchPageTests(unittest.TestCase):
     def test_batch_page_contains_upload_voice_type_and_char_progress(self) -> None:
         html = self.library.batch_html().decode("utf-8")
         for text in (
-            "上传并登记", "音色", "语料类型", "开始合成", "已合成", "共 ",
+            "上传并登记", "音色", "语料类型", "开始合成",
+            "合成语料句子", "合成字数", "当前批", "batchLine",
             "全选", "已选", "预估总时间", "预估剩余时间", "实际已执行",
+            "合成块（排序后长度相近的分批，整批写入中间文件即完成）",
+            "中间态完成数据（等待合并最终落盘）", "intermediateStat",
+            "batchHint", "等待本任务首批句子合成完成",
             "选择此章节及以后", "chapterWarn", "chapter-utils.js",
             "跳过合成", "serverChapterPercent",
             "跳过 TTS 合成",
             "每千字耗时", "perThousandSeconds",
-            "实时率 RTF", "RTF（实时率）", "总耗时 ÷ 总播放时长", "缓存命中不计入",
+            "实时率 RTF", "RTF（实时率）", "纯合成耗时 ÷ 合成的语料可播放时长",
+            "缓存命中不计入",
             "rtfValue", "rtfDetail", "/api/library/synth-stats", "data-tip",
             "resumeActiveJob", "/api/library/sync/active",
             "本地已有数据", "服务器合成数据", "待下载", "localChapterPercent",
@@ -146,6 +151,42 @@ class BatchPageTests(unittest.TestCase):
         data = self.library.synth_stats(service["id"], 5)
         self.assertIn("朗读服务不可用", data["error"])
         self.assertIsNone(data["rtf"])
+
+    def test_synth_progress_fields_forwarded_for_progress_stats(self) -> None:
+        fields = self.library._synth_progress_fields({
+            "task_chars_done": 1200,
+            "task_chars_total": 5000,
+            "task_sentences_done": 30,
+            "task_sentences_total": 120,
+            "batch": {"done": 4, "total": 10, "chunks": 2},
+            "synth_batches_done": 7,
+            "synth_batches_total": 20,
+            "intermediate_chars": 300,
+            "intermediate_sentences": 8,
+            "intermediate_chunks": 1,
+            "rtf_synth_ms": 2500,
+            "rtf_audio_ms": 10000,
+        })
+        self.assertEqual(fields["task_chars_done"], 1200)
+        self.assertEqual(fields["task_chars_total"], 5000)
+        self.assertEqual(fields["task_sentences_done"], 30)
+        self.assertEqual(fields["task_sentences_total"], 120)
+        self.assertEqual(fields["batch"], {"done": 4, "total": 10, "chunks": 2})
+        self.assertEqual(fields["synth_batches_done"], 7)
+        self.assertEqual(fields["synth_batches_total"], 20)
+        self.assertEqual(fields["intermediate_chars"], 300)
+        self.assertEqual(fields["intermediate_sentences"], 8)
+        self.assertEqual(fields["intermediate_chunks"], 1)
+        self.assertEqual(fields["rtf"], 0.25)
+
+    def test_synth_progress_fields_fall_back_to_pending_counts(self) -> None:
+        fields = self.library._synth_progress_fields({
+            "pending_chars": 800,
+            "pending_sentences": 20,
+        })
+        self.assertEqual(fields["task_chars_total"], 800)
+        self.assertEqual(fields["task_sentences_total"], 20)
+        self.assertIsNone(fields["rtf"])
 
     def test_upload_reuses_existing_local_book_by_signature(self) -> None:
         book_file = self.tmp / "local.txt"
