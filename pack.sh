@@ -62,6 +62,10 @@ FILES=(
   bookid.py
   ds2V2.html
   web/manage.html
+  web/batch.html
+  web/sentence-splitter.js
+  web/chapter-utils.js
+  web/pause-settings.js
   start.sh
   stop.sh
   start.bat

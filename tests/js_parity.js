@@ -24,11 +24,11 @@ function grab(startText, endText) {
 }
 
 const source = [
+  fs.readFileSync(path.join(__dirname, '..', 'web', 'sentence-splitter.js'), 'utf8'),
   grab('const NUM = ', 'function parseBook'),
   grab('function scoreText(t) {', 'function decodeBuffer'),
   grab('function decodeBuffer(buf) {', 'const NUM = '),
-  grab('function parseBook(text) {', '/* 句子切分'),
-  grab('const SENT_END = ', 'function splitSentences'),
+  grab('function parseBook(text) {', 'function effectiveLen'),
   grab('function splitSentences(text) {', 'function tailChar'),
   grab('function tailChar(text) {', '/* 一整章的句子'),
   grab('function chapterSentences(ch) {', '/* ========================================================='),

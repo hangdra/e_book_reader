@@ -27,7 +27,7 @@ from __future__ import annotations
 import hashlib
 import re
 
-MD5_VERSION = 1
+MD5_VERSION = 2
 
 #: 章 / 卷标题里允许的数字（与阅读器一致）
 NUM = "0-9零一二三四五六七八九十百千万两〇"
@@ -45,12 +45,20 @@ _JS_WS = (
 )
 _JS_SPACE_RE = re.compile(r"[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+")
 
-#: 分句用（与阅读器 splitSentences 一致）
-SENT_END = "。！？!?；;"
-SENT_TAIL = "”’」』）)】》〉]｝}"
-ELLIPSIS = "…‥"
-MIN_ELLIPSIS_LEN = 12
-_EFFECTIVE_RE = re.compile(r"[\s“”‘’\"'「」『』（）()【】《》〈〉\[\]{}]")
+#: 分句规则与 web/sentence-splitter.js（R1–R7）保持一致
+_SPLIT_MAX = 160
+_OPEN_TO_CLOSE = {
+    "“": "”", "‘": "’", "「": "」", "『": "』", "《": "》",
+    "〈": "〉", "【": "】", "〔": "〕", "（": "）", "(": ")",
+    "[": "]", "{": "}",
+}
+_CLOSERS = {v: k for k, v in _OPEN_TO_CLOSE.items()}
+_SPLIT_BOUNDARY = set("。！？!?…‥；;.")
+_SPLIT_PARTICLES = "的了着"
+_ABBREVIATIONS = {
+    "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc",
+    "fig", "no", "vol", "inc", "ltd", "co", "corp", "e.g", "i.e", "a.m", "p.m",
+}
 
 _CHAPTER_VERSION_RE = re.compile(r"\r\n|\r|\n")
 
@@ -73,6 +81,34 @@ def normalize_text(text: str) -> str:
 
 def sentence_md5(text: str) -> str:
     return md5_text((text or "").strip())
+
+
+#: 缓存 L1 规范化（与 novel-tts/services/tts_cache.py 及 web/sentence-splitter.js 一致）
+_CACHE_QUOTES = str.maketrans(
+    {
+        "“": '"', "”": '"', "„": '"', "‟": '"', "«": '"', "»": '"',
+        "「": '"', "」": '"', "『": '"', "』": '"', "＂": '"',
+        "‘": "'", "’": "'", "‚": "'", "‛": "'", "＇": "'",
+    }
+)
+_CACHE_INVISIBLE = re.compile(
+    "[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f"
+    "\u200b-\u200f\u202a-\u202e\u2060\ufeff]"
+)
+_CACHE_WS = re.compile(r"\s+")
+
+
+def cache_normalize_text(text: str) -> str:
+    """句子缓存键用规范化：换行、不可见字符、引号样式、连续空白。"""
+    out = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    out = _CACHE_INVISIBLE.sub("", out)
+    out = out.translate(_CACHE_QUOTES)
+    return _CACHE_WS.sub(" ", out).strip()
+
+
+def cache_sentence_md5(text: str) -> str:
+    """L1 缓存摘要；与内容指纹 sentence_md5 分开，避免改写既有语料 md5。"""
+    return md5_text(cache_normalize_text(text))
 
 
 def chapter_md5(sentences) -> str:
@@ -243,54 +279,211 @@ def parse_book(text: str) -> dict:
     return {"chapters": chapters, "volumes": volumes}
 
 
-def effective_len(text: str) -> int:
-    return utf16_len(_EFFECTIVE_RE.sub("", text or ""))
+def _ascii_alnum(ch: str | None) -> bool:
+    return bool(ch) and ch.isascii() and ch.isalnum()
+
+
+def _digit(ch: str | None) -> bool:
+    return bool(ch) and "0" <= ch <= "9"
+
+
+def _space(ch: str | None) -> bool:
+    return bool(ch) and ch.isspace()
+
+
+def _apostrophe(chars: list[str], i: int, stack: list[dict]) -> bool:
+    ch = chars[i]
+    prev = chars[i - 1] if i > 0 else None
+    nxt = chars[i + 1] if i + 1 < len(chars) else None
+    if ch == "’":
+        if _ascii_alnum(prev) and _ascii_alnum(nxt):
+            return True
+        if stack and stack[-1]["ch"] == "‘":
+            return False
+        return _ascii_alnum(prev) or _ascii_alnum(nxt)
+    if ch != "'":
+        return False
+    if _ascii_alnum(prev) and _ascii_alnum(nxt):
+        return True
+    if stack and stack[-1]["ch"] == "'":
+        return False
+    return _ascii_alnum(prev) and not stack
+
+
+def _scan_structure(chars: list[str]) -> dict:
+    stack: list[dict] = []
+    depth_before = [0] * len(chars)
+    depth_after = [0] * len(chars)
+    max_depth = 0
+    for i, ch in enumerate(chars):
+        depth_before[i] = len(stack)
+        if ch in {'"', "'"}:
+            if _apostrophe(chars, i, stack):
+                depth_after[i] = len(stack)
+                continue
+            if stack and stack[-1]["ch"] == ch:
+                stack.pop()
+            else:
+                stack.append({"ch": ch, "expected": ch})
+        elif ch in _OPEN_TO_CLOSE:
+            stack.append({"ch": ch, "expected": _OPEN_TO_CLOSE[ch]})
+        elif ch in _CLOSERS:
+            if ch == "’" and _apostrophe(chars, i, stack):
+                depth_after[i] = len(stack)
+                continue
+            if not stack or stack[-1]["expected"] != ch:
+                return {
+                    "balanced": False,
+                    "depthBefore": depth_before,
+                    "maxDepth": max(max_depth, len(stack)),
+                }
+            stack.pop()
+        depth_after[i] = len(stack)
+        max_depth = max(max_depth, len(stack))
+    return {
+        "balanced": not stack,
+        "depthBefore": depth_before,
+        "depthAfter": depth_after,
+        "maxDepth": max_depth,
+    }
+
+
+def _word_before(chars: list[str], dot_index: int) -> str:
+    i = dot_index - 1
+    out = ""
+    while i >= 0 and chars[i].isascii() and (chars[i].isalpha() or chars[i] == "."):
+        out = chars[i] + out
+        i -= 1
+    return out
+
+
+def _abbreviation(chars: list[str], i: int) -> bool:
+    if chars[i] != "." or i == 0:
+        return False
+    word = _word_before(chars, i)
+    if not word:
+        return False
+    if word.lower() in _ABBREVIATIONS:
+        return True
+    if re.fullmatch(r"([A-Za-z]\.)+[A-Za-z]", word):
+        return True
+    if re.fullmatch(r"[A-Z]", word):
+        nxt = chars[i + 1] if i + 1 < len(chars) else None
+        return not nxt or _space(nxt) or nxt in {'"', "“"}
+    return False
+
+
+def _protected_split(chars: list[str], i: int) -> bool:
+    ch = chars[i]
+    prev = chars[i - 1] if i > 0 else None
+    nxt = chars[i + 1] if i + 1 < len(chars) else None
+    if ch == ".":
+        if _ascii_alnum(prev) and _ascii_alnum(nxt):
+            return True
+        if _digit(nxt) and (not prev or _space(prev) or prev in {"(", "（"}):
+            return True
+        if _abbreviation(chars, i):
+            return True
+    if ch == "," and _digit(prev) and _digit(nxt):
+        return True
+    if ch == ":" and _digit(prev) and _digit(nxt):
+        return True
+    if ch == ":" and nxt == "/" and i + 2 < len(chars) and chars[i + 2] == "/":
+        return True
+    if ch == ":" and _ascii_alnum(prev) and nxt in {"\\", "/"}:
+        return True
+    return False
+
+
+def _soft_split_segment(chars: list[str], max_chars: int) -> list[tuple[list[str], bool]]:
+    if len(chars) <= max_chars:
+        return [(chars, False)]
+    parts: list[tuple[list[str], bool]] = []
+    start = 0
+    while len(chars) - start > max_chars:
+        part = chars[start:]
+        info = _scan_structure(part)
+        cut = -1
+        for k in range(min(max_chars, len(part) - 1), 0, -1):
+            if not info.get("balanced"):
+                break
+            if info["depthBefore"][k] != 0:
+                continue
+            nxt = part[k]
+            prev = part[k - 1]
+            if _space(nxt):
+                cut = k
+                break
+            if prev in _SPLIT_PARTICLES and nxt and not _ascii_alnum(nxt):
+                cut = k
+                break
+        if cut <= 0:
+            break
+        piece = js_trim("".join(part[:cut]))
+        if piece:
+            parts.append((list(piece), True))
+        start += cut
+    rest = js_trim("".join(chars[start:]))
+    if rest:
+        parts.append((list(rest), bool(parts)))
+    return parts or [(chars, False)]
 
 
 def split_sentences(text: str) -> list[str]:
-    """按中文标点切句（省略号不无条件断句），保留标点与收尾引号。"""
-    out: list[str] = []
-    buf: list[str] = []
+    """按 R1–R7 分句；与阅读器 ``SentenceSplitter``（web/sentence-splitter.js）一致。"""
     chars = list(text or "")
-    i = 0
+    if not js_trim(text or ""):
+        return []
+    structure = _scan_structure(chars)
+    if not structure["balanced"]:
+        # 引号 / 括号不成对：整段返回，由调用方决定是否提示或整段合成
+        trimmed = js_trim(text or "")
+        return [trimmed] if trimmed else []
+
+    raw_segments: list[str] = []
+    buf: list[str] = []
+    cursor = 0
     n = len(chars)
-    while i < n:
-        ch = chars[i]
-        buf.append(ch)
-        if ch in SENT_END:
-            while i + 1 < n and chars[i + 1] in SENT_END:
-                i += 1
-                buf.append(chars[i])
-            while i + 1 < n and chars[i + 1] in SENT_TAIL:
-                i += 1
-                buf.append(chars[i])
-            sentence = "".join(buf)
-            if js_trim(sentence):
-                out.append(sentence)
-            buf = []
-            i += 1
-            continue
-        if ch in ELLIPSIS:
-            while i + 1 < n and chars[i + 1] in ELLIPSIS:
-                i += 1
-                buf.append(chars[i])
-            next_is_end = i + 1 < n and chars[i + 1] in SENT_END
-            if not next_is_end and effective_len("".join(buf)) >= MIN_ELLIPSIS_LEN:
-                while i + 1 < n and chars[i + 1] in SENT_TAIL:
-                    i += 1
-                    buf.append(chars[i])
-                sentence = "".join(buf)
-                if js_trim(sentence):
-                    out.append(sentence)
+    while cursor < n:
+        ch = chars[cursor]
+        if ch in {"\n", "\r"} and structure["depthBefore"][cursor] == 0:
+            if buf:
+                raw_segments.append(js_trim("".join(buf)))
                 buf = []
-            i += 1
+            cursor += 1
             continue
-        i += 1
+        buf.append(ch)
+        if (
+            structure["depthBefore"][cursor] == 0
+            and ch in _SPLIT_BOUNDARY
+            and not _protected_split(chars, cursor)
+        ):
+            j = cursor + 1
+            while (
+                j < n
+                and structure["depthBefore"][j] == 0
+                and chars[j] in _SPLIT_BOUNDARY
+                and not _protected_split(chars, j)
+            ):
+                buf.append(chars[j])
+                j += 1
+            raw_segments.append(js_trim("".join(buf)))
+            buf = []
+            cursor = j
+            continue
+        cursor += 1
     if buf:
-        sentence = "".join(buf)
-        if js_trim(sentence):
-            out.append(sentence)
-    return [item for item in out if js_trim(item)]
+        raw_segments.append(js_trim("".join(buf)))
+
+    out: list[str] = []
+    for raw in raw_segments:
+        if not raw or not any(ch.isalnum() for ch in raw):
+            continue
+        for part_chars, _soft in _soft_split_segment(list(raw), _SPLIT_MAX):
+            part = js_trim("".join(part_chars))
+            if part and any(ch.isalnum() for ch in part):
+                out.append(part)
+    return out
 
 
 def chapter_sentences(chapter: dict) -> list[str]:

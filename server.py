@@ -101,6 +101,62 @@ AUDIO_EXT_FORMAT = {
     ".m4a": "m4a",
     ".flac": "flac",
 }
+
+# 阅读器句末停顿设置的默认值（与 novel-tts 的默认值保持一致，毫秒）。
+# 书库设置只决定阅读器是否使用 manifest 的 pause_after_ms，或用自己的符号表覆盖。
+PAUSE_KEYS = (
+    "。", "！", "？", "!", "?", "…", "‥", "；", ";",
+    "，", ",", "、", "：", ":", ".", "default", "empty",
+)
+PAUSE_DEFAULTS = {
+    "。": 420, "！": 380, "？": 380, "!": 380, "?": 380,
+    "…": 600, "‥": 220, "；": 350, ";": 350,
+    "，": 180, ",": 180, "、": 180, "：": 180, ":": 180,
+    ".": 220, "default": 220, "empty": 200,
+}
+
+
+def normalize_pause_settings(raw) -> dict:
+    out = {key: int(PAUSE_DEFAULTS[key]) for key in PAUSE_KEYS}
+    if isinstance(raw, dict):
+        for key in PAUSE_KEYS:
+            if key not in raw:
+                continue
+            value = raw.get(key)
+            if isinstance(value, bool) or value is None:
+                continue
+            try:
+                number = int(value)
+            except (TypeError, ValueError):
+                continue
+            out[key] = max(0, min(10000, number))
+    return out
+
+
+def normalize_reader_settings(raw) -> dict:
+    """阅读器设置（目前只有句末停顿）：``pause_source`` + ``pauses`` + ``pause_overrides``。"""
+    doc = raw if isinstance(raw, dict) else {}
+    source_raw = str(doc.get("pause_source") or "")
+    source = source_raw if source_raw in {"server", "custom"} else ""
+    pauses = normalize_pause_settings(doc.get("pauses"))
+    raw_overrides = doc.get("pause_overrides")
+    fallback = source == "custom" or (not source and source_raw == "custom")
+    overrides = {}
+    for key in PAUSE_KEYS:
+        if isinstance(raw_overrides, dict) and key in raw_overrides:
+            value = raw_overrides.get(key)
+            if isinstance(value, str):
+                value = value.strip().lower() not in {"", "0", "false", "off", "server"}
+            overrides[key] = bool(value)
+        else:
+            overrides[key] = fallback
+    if not source:
+        source = "custom" if any(overrides.values()) else "server"
+    return {
+        "pause_source": source,
+        "pauses": pauses,
+        "pause_overrides": overrides,
+    }
 # 本机朗读数据转码（不重新合成，只把已有音频逐块转成目标格式）。
 # args 按语音优先；ffmpeg 输出扩展名跟随 ext，避免 Ogg Opus 被写成 .opus 后部分浏览器不识别。
 COMPACT_FORMATS = (
@@ -545,6 +601,204 @@ class Library:
     def resolve_audio(self, book: dict) -> Path | None:
         return self.resolve_user_path(book.get("audio_dir"))
 
+    # ---- 按内容指纹找回已下载语料目录 ------------------------------------
+
+    @staticmethod
+    def _iter_readaloud_dirs(roots, max_depth: int = 4):
+        """在已知目录下找 ``*.readaloud``；遇到语料目录本身不再往下钻。"""
+        seen: set[str] = set()
+        for root in roots or []:
+            if not root:
+                continue
+            root = Path(root)
+            if not root.is_dir():
+                continue
+            if root.name.endswith(".readaloud"):
+                key = str(root.resolve())
+                if key not in seen:
+                    seen.add(key)
+                    yield root.resolve()
+                continue
+            root_depth = len(root.parts)
+            for dirpath, dirnames, _filenames in os.walk(root):
+                current = Path(dirpath)
+                depth = len(current.parts) - root_depth
+                keep: list[str] = []
+                for name in dirnames:
+                    candidate = current / name
+                    if name.endswith(".readaloud"):
+                        key = str(candidate.resolve())
+                        if key not in seen:
+                            seen.add(key)
+                            yield candidate.resolve()
+                        continue
+                    if name.startswith(".") or name in {
+                        "__pycache__", "node_modules", "books", "backups",
+                    }:
+                        continue
+                    keep.append(name)
+                dirnames[:] = keep if depth + 1 < max_depth else []
+
+    @staticmethod
+    def _corpus_index_paths(directory: Path) -> list[Path]:
+        paths: list[Path] = []
+        root_index = directory / "index.json"
+        if root_index.is_file():
+            paths.append(root_index)
+        voices = directory / "voices"
+        if voices.is_dir():
+            for child in voices.iterdir():
+                if not child.is_dir():
+                    continue
+                index = child / "index.json"
+                if index.is_file():
+                    paths.append(index)
+        return paths
+
+    @staticmethod
+    def _audio_content_fingerprints(content: dict) -> dict:
+        def low(value) -> str:
+            return str(value or "").strip().lower()
+
+        chapters = content.get("chapters") if isinstance(content, dict) else []
+        if isinstance(chapters, dict):
+            rows = list(chapters.values())
+        elif isinstance(chapters, list):
+            rows = chapters
+        else:
+            rows = []
+        chapter_map: dict[int, str] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            try:
+                index = int(row.get("index"))
+            except (TypeError, ValueError):
+                continue
+            md5_value = low(row.get("md5"))
+            if md5_value:
+                chapter_map[index] = md5_value
+        return {
+            "book_md5": low(content.get("book_md5") or content.get("md5")),
+            "file_md5": low(content.get("file_md5")),
+            "text_md5": low(content.get("text_md5")),
+            "chapters": chapter_map,
+        }
+
+    def _read_corpus_fingerprints(self, directory: Path) -> list[dict]:
+        out: list[dict] = []
+        for index_path in self._corpus_index_paths(directory):
+            data = read_json_file(index_path, {})
+            if not isinstance(data, dict):
+                continue
+            chapters = data.get("chapters")
+            chapter_map: dict[int, str] = {}
+            if isinstance(chapters, list):
+                for row in chapters:
+                    if not isinstance(row, dict):
+                        continue
+                    try:
+                        index = int(row.get("index"))
+                    except (TypeError, ValueError):
+                        continue
+                    md5_value = str(row.get("md5") or "").strip().lower()
+                    if md5_value:
+                        chapter_map[index] = md5_value
+            out.append(
+                {
+                    "book_md5": str(data.get("book_md5") or data.get("md5") or "").strip().lower(),
+                    "file_md5": str(data.get("file_md5") or "").strip().lower(),
+                    "text_md5": str(data.get("text_md5") or "").strip().lower(),
+                    "chapters": chapter_map,
+                }
+            )
+        return out
+
+    @staticmethod
+    def _corpus_match_score(fingerprints: list[dict], content: dict) -> int:
+        """返回匹配分值；章节指纹必须按下标全部对齐才作为兜底命中。"""
+        wanted = Library._audio_content_fingerprints(content)
+        best = 0
+        for item in fingerprints:
+            score = 0
+            if wanted["book_md5"] and item.get("book_md5") == wanted["book_md5"]:
+                score = 1000
+            elif wanted["file_md5"] and item.get("file_md5") == wanted["file_md5"]:
+                score = 900
+            elif wanted["text_md5"] and item.get("text_md5") == wanted["text_md5"]:
+                score = 800
+            else:
+                saved = item.get("chapters") or {}
+                if saved and wanted["chapters"]:
+                    if all(wanted["chapters"].get(index) == md5_value for index, md5_value in saved.items()):
+                        score = 500
+            if score > best:
+                best = score
+        return best
+
+    def _adopt_matching_audio_dir(self, book: dict, content: dict | None = None) -> bool:
+        """书库记录被删除后重传时，按 md5 把仍留在磁盘上的旧语料目录接回来。
+
+        优先使用当前 ``audio_dir``；只有当前目录没有可识别语料时才扫描旧目录。
+        这样不会覆盖用户手工指定的朗读数据目录。
+        """
+        content = content or book.get("content") or {}
+        if not isinstance(content, dict) or not content:
+            return False
+        current = self.resolve_audio(book)
+        if current and current.is_dir():
+            current_fps = self._read_corpus_fingerprints(current)
+            if self._corpus_match_score(current_fps, content) > 0:
+                return False
+
+        book_file = self.resolve_user_path(book.get("book_path"))
+        roots: list[Path] = [self.dir]
+        if book_file and book_file.parent and book_file.parent != self.dir:
+            roots.append(book_file.parent)
+        candidates: list[tuple[int, int, Path]] = []
+        for root_index, root in enumerate(roots):
+            # 数据目录可以多级，电子书旁边的 .readaloud 只看直接子目录，避免扫整台机器
+            max_depth = 4 if root_index == 0 else 1
+            for directory in self._iter_readaloud_dirs([root], max_depth=max_depth):
+                if current and directory == current:
+                    continue
+                fps = self._read_corpus_fingerprints(directory)
+                score = self._corpus_match_score(fps, content)
+                if score > 0:
+                    try:
+                        size = self._tree_size(directory)
+                    except OSError:
+                        size = 0
+                    candidates.append((score, size, directory))
+        if not candidates:
+            return False
+        candidates.sort(key=lambda item: (item[0], item[1], str(item[2])), reverse=True)
+        chosen = candidates[0][2]
+        book["audio_dir"] = self.store_path(chosen)
+        return True
+
+    def repair_audio_links(self) -> int:
+        """启动后按内容指纹检查一次书库；把仍留在磁盘上的旧语料目录接回记录。"""
+        changed = 0
+        with self.lock:
+            doc = read_json_file(self.books_file, {"version": 1, "books": []})
+            for book in doc.get("books") or []:
+                if not isinstance(book, dict):
+                    continue
+                content = book.get("content")
+                if not isinstance(content, dict) or not content:
+                    content = self._precompute_identity(book)
+                if not content:
+                    continue
+                try:
+                    if self._adopt_matching_audio_dir(book, content):
+                        changed += 1
+                except Exception:  # noqa: BLE001
+                    LOG.warning("修复朗读数据目录失败：%s", book.get("name"), exc_info=True)
+            if changed:
+                write_json_file(self.books_file, doc)
+        return changed
+
     # ---- 书籍 -----------------------------------------------------------
 
     @staticmethod
@@ -670,6 +924,56 @@ class Library:
     def _book_sort_key(book: dict) -> str:
         return str(book.get("last_opened_at") or book.get("updated_at") or book.get("created_at") or "")
 
+    @classmethod
+    def _ordered_books(cls, books: list, saved_order) -> list:
+        """按书架拖动保存的顺序排序；没记录过顺序的书保持默认排序并在前面。"""
+        default = sorted(books, key=cls._book_sort_key, reverse=True)
+        if not isinstance(saved_order, list):
+            return default
+        positions: dict[str, int] = {}
+        for index, value in enumerate(saved_order):
+            book_id = str(value or "")
+            if book_id and book_id not in positions:
+                positions[book_id] = index
+        if not positions:
+            return default
+        saved = [
+            book for book in default
+            if str(book.get("id") or "") in positions
+        ]
+        saved.sort(key=lambda book: positions[str(book.get("id") or "")])
+        unsaved = [
+            book for book in default
+            if str(book.get("id") or "") not in positions
+        ]
+        return unsaved + saved
+
+    def set_book_order(self, payload: dict) -> dict:
+        raw_ids = payload.get("ids") if isinstance(payload, dict) else None
+        if not isinstance(raw_ids, list):
+            raise ApiError(400, "ids 必须是数组")
+        with self.lock:
+            doc = read_json_file(self.books_file, {"version": 1, "books": []})
+            books = [book for book in (doc.get("books") or []) if isinstance(book, dict)]
+            known = {str(book.get("id") or "") for book in books if book.get("id")}
+            ordered: list[str] = []
+            seen: set[str] = set()
+            for value in raw_ids:
+                book_id = str(value or "")
+                if book_id and book_id in known and book_id not in seen:
+                    ordered.append(book_id)
+                    seen.add(book_id)
+            # 没提交的书保持当前顺序追加到最后，避免一次局部提交打乱其它书。
+            for book in self._ordered_books(books, doc.get("book_order")):
+                book_id = str(book.get("id") or "")
+                if book_id and book_id not in seen:
+                    ordered.append(book_id)
+                    seen.add(book_id)
+            doc["book_order"] = ordered
+            doc["version"] = doc.get("version") or 1
+            write_json_file(self.books_file, doc)
+        return {"ok": True, "ids": ordered}
+
     def state(self) -> dict:
         with self.lock:
             books_doc = read_json_file(self.books_file, {"version": 1, "books": []})
@@ -681,8 +985,8 @@ class Library:
             raw_books = [b for b in books_doc.get("books", []) if isinstance(b, dict)]
             # 页面一打开就要能看到 md5：先限时补一部分，剩下的由后台线程继续。
             self._prime_identities(raw_books)
+            raw_books = self._ordered_books(raw_books, books_doc.get("book_order"))
             books = [self._book_public(b, progress_items) for b in raw_books]
-            books.sort(key=self._book_sort_key, reverse=True)
             services = [self._service_public(s) for s in services_doc.get("services", []) if isinstance(s, dict)]
             services.sort(key=lambda s: (not bool(s.get("is_default")), str(s.get("created_at") or "")))
             return {
@@ -722,6 +1026,7 @@ class Library:
             "books": st["books"],
             "progress": st["progress"],
             "bookmarks": st["bookmarks"],
+            "settings": st["settings"],
         }
 
     def get_book_raw(self, book_id: str) -> dict:
@@ -776,7 +1081,13 @@ class Library:
         if book_id:
             with self.lock:
                 cached = self._content_cache.get(book_id)
-            if cached and not refresh and cached.get("sig") == sig:
+            if (
+                cached
+                and not refresh
+                and cached.get("sig") == sig
+                and int((cached.get("summary") or {}).get("md5_version") or 0)
+                == bookid.MD5_VERSION
+            ):
                 return cached
         try:
             raw = path.read_bytes()
@@ -817,6 +1128,11 @@ class Library:
     @staticmethod
     def _cached_identity(book: dict) -> dict:
         content = book.get("content") if isinstance(book.get("content"), dict) else {}
+        if (
+            content.get("book_md5")
+            and int(content.get("md5_version") or 1) != bookid.MD5_VERSION
+        ):
+            return {}
         return dict(content) if content.get("book_md5") else {}
 
     def _identity_from_corpus(self, book: dict) -> dict:
@@ -921,6 +1237,8 @@ class Library:
                     LOG.warning(
                         "后台计算内容 md5 失败：%s", book.get("name"), exc_info=True
                     )
+            # 书库记录删过、但旧 .readaloud 还在时，按 md5 接回已有语料目录
+            self.repair_audio_links()
         except Exception:  # noqa: BLE001
             LOG.warning("后台内容 md5 扫描失败", exc_info=True)
 
@@ -961,6 +1279,7 @@ class Library:
         name = clean_text(payload.get("name"), 300) or (book_abs.stem if book_abs else "未命名")
         audio_raw = clean_text(payload.get("audio_dir"), 2000)
         note = clean_text(payload.get("note"), 2000)
+        adopted = False
         with self.lock:
             doc = read_json_file(self.books_file, {"version": 1, "books": []})
             books = doc.setdefault("books", [])
@@ -991,6 +1310,10 @@ class Library:
             doc["version"] = doc.get("version") or 1
             write_json_file(self.books_file, doc)
             self._precompute_identity(entry)
+            # 记录被删后重新上传：如果旧 .readaloud 还在磁盘上，按内容 md5 接回来
+            if self._adopt_matching_audio_dir(entry, entry.get("content")):
+                adopted = True
+                write_json_file(self.books_file, doc)
             progress_doc = read_json_file(self.progress_file, {"version": 1, "items": {}})
             items = progress_doc.get("items") if isinstance(progress_doc.get("items"), dict) else {}
             public = self._book_public(entry, items)
@@ -1000,7 +1323,83 @@ class Library:
             warnings.append("电子书文件不存在，阅读前请确认路径")
         if public["audio_exists"] and not public["audio_has_data"]:
             warnings.append("朗读数据目录存在，但里面还没有朗读数据")
-        return {"book": public, "warnings": warnings}
+        return {"book": public, "warnings": warnings, "audio_reused": adopted}
+
+    @staticmethod
+    def _identity_match_score(identity: dict, other: dict) -> tuple[int, str]:
+        """整本书签名匹配：book_md5 > file_md5 > text_md5。"""
+        if not isinstance(identity, dict) or not isinstance(other, dict):
+            return 0, ""
+        for field, score in (("book_md5", 1000), ("file_md5", 900), ("text_md5", 800)):
+            wanted = str(identity.get(field) or "").strip().lower()
+            saved = str(other.get(field) or "").strip().lower()
+            if wanted and wanted == saved:
+                return score, field
+        return 0, ""
+
+    def find_matching_book(self, identity: dict) -> tuple[dict | None, str]:
+        """按内容签名在书库里找已收录的电子书；返回 (原始书目记录, 匹配字段)。"""
+        wanted = identity if isinstance(identity, dict) else {}
+        if not any(
+            str(wanted.get(field) or "").strip()
+            for field in ("book_md5", "file_md5", "text_md5")
+        ):
+            return None, ""
+        with self.lock:
+            doc = read_json_file(self.books_file, {"version": 1, "books": []})
+            books = [
+                copy.deepcopy(book)
+                for book in (doc.get("books") or [])
+                if isinstance(book, dict)
+            ]
+        best_key = None
+        best_book = None
+        best_field = ""
+        for book in books:
+            # 优先用书目里缓存的签名，避免每次上传都把整库电子书重新解析一遍；
+            # 文件大小或 mtime 变了再重算。
+            other = self._cached_identity(book)
+            if other:
+                _path, sig = self._content_signature(book)
+                same_file = (
+                    sig is None
+                    or (
+                        other.get("file_size") is not None
+                        and int(other.get("file_size") or -1) == int(sig[0])
+                        and other.get("file_mtime_ns") is not None
+                        and int(other.get("file_mtime_ns") or 0) == int(sig[1])
+                    )
+                )
+                if not same_file:
+                    other, _error = self.identity_for_book(book, refresh=True)
+            else:
+                other, _error = self.identity_for_book(book)
+            score, field = self._identity_match_score(wanted, other)
+            if not score:
+                continue
+            book_path = self.resolve_user_path(book.get("book_path"))
+            exists = bool(book_path and book_path.is_file())
+            stamp = str(
+                book.get("last_opened_at")
+                or book.get("updated_at")
+                or book.get("created_at")
+                or ""
+            )
+            key = (score, 1 if exists else 0, stamp)
+            if best_key is None or key > best_key:
+                best_key = key
+                best_book = book
+                best_field = field
+        return best_book, best_field
+
+    def match_uploaded_file(self, path: Path, name: str = "") -> tuple[dict | None, str]:
+        """读取待上传文件并算出内容签名，再与书库中已有电子书比对。"""
+        raw = Path(path).read_bytes()
+        text = bookid.decode_book_bytes(raw)
+        built = bookid.book_identity_for(
+            text, name or Path(path).name, bookid.md5_hex(raw)
+        )
+        return self.find_matching_book(built["summary"])
 
     def update_book(self, book_id: str, payload: dict) -> dict:
         with self.lock:
@@ -1045,6 +1444,10 @@ class Library:
                 with self.lock:
                     self._content_cache.pop(str(target.get("id") or ""), None)
                 self._precompute_identity(target)
+                if "audio_dir" not in payload and self._adopt_matching_audio_dir(
+                    target, target.get("content")
+                ):
+                    write_json_file(self.books_file, doc)
             progress_doc = read_json_file(self.progress_file, {"version": 1, "items": {}})
             items = progress_doc.get("items") if isinstance(progress_doc.get("items"), dict) else {}
             return {"book": self._book_public(target, items)}
@@ -1863,7 +2266,13 @@ class Library:
         try:
             try:
                 proc = subprocess.run(
-                    cmd, capture_output=True, text=True, timeout=900, check=False
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=900,
+                    check=False,
                 )
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise ApiError(500, f"ffmpeg 转码失败：{exc}") from exc
@@ -2714,6 +3123,7 @@ class Library:
         remote_book: dict = {}
         matched_by: list[str] = []
         chapter_mode = False
+        source_matched = False
 
         if payload["remote"]["available"] and book_md5:
             found = None
@@ -2726,20 +3136,31 @@ class Library:
                 value = str(identity.get(field) or "")
                 if value and (field, value) not in candidates:
                     candidates.append((field, value))
+            found_list: list[tuple[str, str, dict]] = []
             for field, value in candidates:
                 try:
-                    found = self._remote_book_by_md5(base, value)
+                    hit = self._remote_book_by_md5(base, value)
                 except ApiError as exc:
                     payload["error"] = str(exc)
-                    found = None
+                    hit = None
                     break
-                if found:
-                    matched_by = list(found.get("query", {}).get("matched_by") or [field])
-                    break
+                if hit:
+                    found_list.append((field, value, hit))
+            if found_list:
+                # 同一本书可能有多个登记记录（book_md5 不同但 file_md5 / text_md5 相同）：
+                # 优先选有音色数据的记录，并把其它命中的记录一起并进来。
+                found_list.sort(
+                    key=lambda item: (
+                        1 if (item[2].get("voices") or []) else 0,
+                        1 if item[0] == "book_md5" else 0,
+                    ),
+                    reverse=True,
+                )
+                matched_field, matched_value, found = found_list[0]
+                matched_by = list(found.get("query", {}).get("matched_by") or [matched_field])
             if payload["error"]:
                 payload["remote"]["available"] = False
             elif found:
-                matched_value = value
                 matched_id = str((found.get("book") or {}).get("book_id") or "")
                 remote_md5s = self._absorb_md5_lookup(
                     found, variant_rows, chapter_map, remote_book
@@ -2759,6 +3180,20 @@ class Library:
                         extra = None
                     if extra:
                         self._absorb_md5_lookup(extra, variant_rows, chapter_map, {})
+                for field, value, other in found_list[1:]:
+                    other_book = other.get("book") if isinstance(other.get("book"), dict) else {}
+                    if (
+                        str(other_book.get("file_md5") or "") == str(identity.get("file_md5") or "")
+                        or str(other_book.get("text_md5") or "") == str(identity.get("text_md5") or "")
+                    ):
+                        source_matched = True
+                    self._absorb_md5_lookup(other, variant_rows, chapter_map, {})
+                primary_book = found.get("book") if isinstance(found.get("book"), dict) else {}
+                if (
+                    str(primary_book.get("file_md5") or "") == str(identity.get("file_md5") or "")
+                    or str(primary_book.get("text_md5") or "") == str(identity.get("text_md5") or "")
+                ):
+                    source_matched = True
                 # 有些章的数据可能登记在"另一条记录"里（例如另一版电子书只补了部分章节）：
                 # 对这些还没对上音色的章，再按章节 md5 批量找一次。
                 covered = {
@@ -2885,11 +3320,30 @@ class Library:
                     }
 
         # 逐章对齐 + 每章的音色覆盖
+        remote_by_index: dict[int, dict] = {}
+        if source_matched:
+            for entry in chapter_map.values():
+                entry_index = as_int((entry or {}).get("index"), -1)
+                if entry_index < 0:
+                    continue
+                prev = remote_by_index.get(entry_index)
+                if prev is None or len((entry or {}).get("cells") or {}) > len(prev.get("cells") or {}):
+                    remote_by_index[entry_index] = entry
         chapters_out: list[dict] = []
         for local_index in sorted(chapter_seeds):
             local = chapter_seeds[local_index]
             md5 = str(local.get("md5") or "")
             remote_entry = chapter_map.get(md5)
+            if source_matched and (
+                remote_entry is None or not (remote_entry.get("cells") or {})
+            ):
+                # 源文件一致、仅分句版本不同：按章节序号对齐（标题一致时）。
+                candidate = remote_by_index.get(local_index)
+                if candidate is not None:
+                    remote_title = str(candidate.get("title") or "").strip()
+                    local_title = str(local.get("title") or "").strip()
+                    if not remote_title or not local_title or remote_title == local_title:
+                        remote_entry = candidate
             cells: list[dict] = []
             local_cells: list[dict] = []
             if remote_entry:
@@ -3052,6 +3506,8 @@ class Library:
                         "name": public["name"],
                         "book_exists": public["book_exists"],
                         "book_md5": str(identity.get("book_md5") or ""),
+                        "file_md5": str(identity.get("file_md5") or ""),
+                        "text_md5": str(identity.get("text_md5") or ""),
                         "chapters": len(identity.get("chapters") or []),
                         "identity_cached": bool(identity),
                         "stale": bool(identity.get("stale")),
@@ -3082,18 +3538,114 @@ class Library:
             name = str(book.get("name") or "").strip()
             key = normalize_book_name(name)
             matches = []
+            seen_ids: set[str] = set()
+            remote_md5 = str(book.get("md5") or "")
+            remote_file_md5 = str(book.get("file_md5") or "")
+            remote_text_md5 = str(book.get("text_md5") or "")
             for row in local:
                 local_name = str(row.get("name") or "").strip()
+                reason = ""
                 if name and local_name == name:
-                    matches.append({**row, "match_reason": "name"})
+                    reason = "name"
                 elif key and normalize_book_name(local_name) == key:
-                    matches.append({**row, "match_reason": "normalized"})
+                    reason = "normalized"
+                elif remote_md5 and row.get("book_md5") == remote_md5:
+                    reason = "md5"
+                elif remote_file_md5 and row.get("file_md5") == remote_file_md5:
+                    reason = "file_md5"
+                elif remote_text_md5 and row.get("text_md5") == remote_text_md5:
+                    reason = "text_md5"
+                if reason and row.get("id") not in seen_ids:
+                    seen_ids.add(row.get("id"))
+                    matches.append({**row, "match_reason": reason})
             book["local_candidates"] = matches[:5]
         payload["books"] = remote_books
         return payload
 
+    def reader_options(self, service_id: str = "") -> dict:
+        """给"一键批量合成"页面：朗读服务的语料类型（profiles）与可用音色。"""
+        service = self._service_raw(service_id)
+        base = normalize_service_url(service.get("url"))
+        payload = {
+            "service": self._service_public(service),
+            "settings": {},
+            "profiles": [],
+            "voices": [],
+            "chunk_sentences": 0,
+            "error": "",
+        }
+        try:
+            data = self._tts_get_json(base, "/api/v1/reader/config")
+        except ApiError as exc:
+            payload["error"] = str(exc)
+            return payload
+        payload["settings"] = (
+            data.get("settings") if isinstance(data.get("settings"), dict) else {}
+        )
+        payload["profiles"] = (
+            data.get("profiles") if isinstance(data.get("profiles"), list) else []
+        )
+        payload["chunk_sentences"] = as_int(data.get("chunk_sentences"), 0)
+        payload["voices"] = [
+            row for row in self._remote_voice_catalog(base)
+            if str(row.get("status") or "") != "draft"
+        ]
+        return payload
+
+    def synth_stats(self, service_id: str = "", limit: int = 5) -> dict:
+        """代理朗读服务的最近 N 条真实合成记录 RTF 统计（缓存命中不计入）。"""
+        try:
+            want = max(1, min(50, int(limit)))
+        except (TypeError, ValueError):
+            want = 5
+        payload = {
+            "limit": want,
+            "samples": 0,
+            "synth_ms": 0,
+            "audio_ms": 0,
+            "rtf": None,
+            "items": [],
+            "error": "",
+        }
+        try:
+            service = self._service_raw(service_id)
+            base = normalize_service_url(service.get("url"))
+            data = self._tts_get_json(
+                base, f"/api/v1/reader/synth-stats?limit={want}"
+            )
+        except ApiError as exc:
+            payload["error"] = str(exc)
+            return payload
+        payload["samples"] = as_int(data.get("samples"), 0)
+        payload["synth_ms"] = as_int(data.get("synth_ms"), 0)
+        payload["audio_ms"] = as_int(data.get("audio_ms"), 0)
+        rtf = data.get("rtf")
+        try:
+            rtf = float(rtf) if rtf is not None else None
+        except (TypeError, ValueError):
+            rtf = None
+        if rtf is None and payload["audio_ms"] > 0:
+            rtf = round(payload["synth_ms"] / payload["audio_ms"], 4)
+        payload["rtf"] = rtf
+        items = data.get("items")
+        if isinstance(items, list):
+            payload["items"] = [
+                {
+                    "ts": str(item.get("ts") or ""),
+                    "elapsed_ms": as_int(item.get("elapsed_ms"), 0),
+                    "audio_ms": as_int(item.get("audio_ms"), 0),
+                    "voice_id": str(item.get("voice_id") or ""),
+                    "engine": str(item.get("engine") or ""),
+                    "chars": as_int(item.get("chars"), 0),
+                }
+                for item in items
+                if isinstance(item, dict)
+            ]
+        return payload
+
     def _map_local_for_remote(self, local_book_id: str, chapters: list[dict],
-                              remote_book_md5: str) -> dict:
+                              remote_book_md5: str, remote_file_md5: str = "",
+                              remote_text_md5: str = "") -> dict:
         book = self.get_book_raw(local_book_id)
         identity, identity_error = self.identity_for_book(book)
         by_md5 = {
@@ -3101,9 +3653,31 @@ class Library:
             for row in identity.get("chapters") or []
             if isinstance(row, dict) and row.get("index") is not None
         }
+        by_index = {
+            int(row.get("index")): row
+            for row in identity.get("chapters") or []
+            if isinstance(row, dict) and row.get("index") is not None
+        }
+        source_match = bool(
+            (remote_file_md5 and remote_file_md5 == str(identity.get("file_md5") or ""))
+            or (remote_text_md5 and remote_text_md5 == str(identity.get("text_md5") or ""))
+        )
         corpora = self._local_corpus_map(book)
+        aligned_by_source = 0
         for chapter in chapters:
             chapter["local_index"] = by_md5.get(str(chapter.get("md5") or ""))
+            if chapter["local_index"] is None and source_match:
+                # 整本书源文件一致但分句版本变了（book_md5 / chapter_md5 都变了）：
+                # 章节顺序和标题仍然一致时按同一序号对齐，仍可下载同内容的语料。
+                remote_index = as_int(chapter.get("index"), -1)
+                local_row = by_index.get(remote_index)
+                remote_title = str(chapter.get("title") or "").strip()
+                local_title = str((local_row or {}).get("title") or "").strip()
+                if local_row is not None and (
+                    not remote_title or not local_title or remote_title == local_title
+                ):
+                    chapter["local_index"] = int(local_row.get("index"))
+                    aligned_by_source += 1
             chapter["local_voices"] = []
             if chapter["local_index"] is None:
                 continue
@@ -3121,6 +3695,11 @@ class Library:
                     }
                 )
         matched = sum(1 for chapter in chapters if chapter.get("local_index") is not None)
+        match_kind = "chapter_md5"
+        if aligned_by_source and aligned_by_source == matched:
+            match_kind = "source_md5"
+        elif aligned_by_source:
+            match_kind = "chapter_md5+source_md5"
         return {
             "book_id": str(book.get("id") or ""),
             "name": str(book.get("name") or ""),
@@ -3128,6 +3707,7 @@ class Library:
             "aligned": bool(
                 remote_book_md5 and str(identity.get("book_md5") or "") == remote_book_md5
             ),
+            "match_kind": match_kind,
             "chapters_total": len(chapters),
             "chapters_matched": matched,
             "local_voices": [
@@ -3156,6 +3736,34 @@ class Library:
         variants = self._remote_book_voices(base, remote_book_id)
         if not variants:
             variants = [row for row in status.get("voices") or [] if isinstance(row, dict)]
+        if not variants and (status.get("voice_id") or status.get("voice_name")):
+            # 旧版 / 平铺目录的书没有 voices 列表：用 status 里记录的音色当默认版本，
+            # 否则对话框里既看不到音色也看不到章节。
+            status_chapters = [
+                row for row in status.get("chapters") or [] if isinstance(row, dict)
+            ]
+            variants = [{
+                "book_id": remote_book_id,
+                "variant_id": str(status.get("variant_id") or ""),
+                "voice_id": str(status.get("voice_id") or ""),
+                "voice_name": str(status.get("voice_name") or ""),
+                "speed": float(status.get("speed") or 1.0),
+                "done_chapters": as_int(status.get("done_chapters"), 0),
+                "total_chapters": as_int(status.get("total_chapters"), len(status_chapters)),
+                "chunks_done": sum(as_int(row.get("chunks_done"), 0) for row in status_chapters),
+                "chunks_total": sum(as_int(row.get("chunks_total"), 0) for row in status_chapters),
+                "bytes": as_int(status.get("bytes"), 0),
+                "duration_ms": as_int(status.get("duration_ms"), 0),
+                "ready": False,
+                "updated_at": status.get("updated_at") or "",
+            }]
+        normalized_variants = []
+        for row in variants:
+            variant_id = str(row.get("variant_id") or "")
+            if not variant_id:
+                variant_id = str(row.get("voice_id") or "legacy")
+            normalized_variants.append({**row, "variant_id": variant_id})
+        variants = normalized_variants
         variant_meta = {str(row.get("variant_id") or ""): row for row in variants}
 
         details: dict[str, dict] = {}
@@ -3163,7 +3771,9 @@ class Library:
             variant_id = str(row.get("variant_id") or "")
             if not variant_id:
                 continue
-            if variant_id == str(status.get("variant_id") or ""):
+            status_variant = str(status.get("variant_id") or "")
+            legacy_variant = str(status.get("voice_id") or "")
+            if variant_id == status_variant or (not status_variant and variant_id == legacy_variant):
                 details[variant_id] = status
                 continue
             try:
@@ -3249,7 +3859,13 @@ class Library:
         local = None
         if local_book_id:
             try:
-                local = self._map_local_for_remote(local_book_id, chapters, remote_book["md5"])
+                local = self._map_local_for_remote(
+                    local_book_id,
+                    chapters,
+                    remote_book["md5"],
+                    remote_book.get("file_md5") or "",
+                    remote_book.get("text_md5") or "",
+                )
             except ApiError as exc:
                 local = {"error": str(exc), "book_id": local_book_id}
         return {
@@ -4643,9 +5259,16 @@ class Library:
         """
         book = self.get_book_raw(book_id)
         mode = "resync" if str(payload.get("mode") or "").lower() == "resync" else "missing"
+        download_only = bool(payload.get("download_only"))
         service_id = clean_text(payload.get("service_id"), 120)
         confirm_synth = bool(payload.get("confirm_synth"))
         engine = clean_text(payload.get("engine"), 60)
+        profile = clean_text(payload.get("profile"), 60)
+        fmt = clean_text(payload.get("format"), 20).lower()
+        try:
+            bitrate = max(0, int(payload.get("bitrate") or 0))
+        except (TypeError, ValueError):
+            bitrate = 0
         try:
             speed = float(payload.get("speed") or 1.0)
         except (TypeError, ValueError):
@@ -4797,6 +5420,26 @@ class Library:
                             "expected_chunks": max(0, chunks_done - local_chunks),
                         }
                     )
+                elif download_only:
+                    # 仅下载模式：服务端已有一部分音频也照样下载，但没有数据的章节不合成。
+                    if cell and cell_remote_index >= 0 and chunks_done > local_chunks:
+                        tasks.append(
+                            {
+                                "index": chapter_index,
+                                "remote_index": int(cell_remote_index),
+                                "book_id": str(
+                                    cell.get("book_id")
+                                    or corpora.get("remote", {}).get("book_id")
+                                    or ""
+                                ),
+                                "title": str(row.get("title") or ""),
+                                "volume_title": str(row.get("volume_title") or ""),
+                                "md5": md5,
+                                "chunks_done": chunks_done,
+                                "chunks_total": chunks_total,
+                                "expected_chunks": max(0, chunks_done - local_chunks),
+                            }
+                        )
                 else:
                     # 服务端没有数据，或者只合成了部分分块：都还需要合成。
                     synth_chapters.append(chapter_index)
@@ -4844,8 +5487,13 @@ class Library:
                 )
             plans.append(plan)
 
-        plans = [plan for plan in plans if plan["tasks"] or plan["synth_chapters"]]
-        if not plans:
+        work_plans = [plan for plan in plans if plan["tasks"] or plan["synth_chapters"]]
+        if not work_plans:
+            if download_only:
+                raise ApiError(
+                    400,
+                    "所选范围内服务端现有的朗读数据都已经在本地，或服务端还没有数据（仅下载模式不会合成）",
+                )
             raise ApiError(400, "所选音色在本地都已经有这些章节的朗读数据")
         if confirm_needed and not confirm_synth:
             raise ApiError(
@@ -4866,8 +5514,12 @@ class Library:
             "book_id": book_id,
             "book_name": str(book.get("name") or ""),
             "mode": mode,
+            "download_only": download_only,
             "speed": speed,
             "engine": engine,
+            "profile": profile,
+            "format": fmt,
+            "bitrate": bitrate,
             "service_id": str(service.get("id") or service_id),
             "service_name": str(service.get("name") or service.get("url") or ""),
             "remote_book_id": str(corpora.get("remote", {}).get("book_id") or ""),
@@ -5081,6 +5733,18 @@ class Library:
         synth_book_id = str(context["book_id"])
         voice_state["synth_book_id"] = synth_book_id
         voice_state["synth_book_md5"] = synth_md5
+        # 新上传/刚登记的书在任务启动时还不知道 remote_book_id，_run_voices_sync
+        # 的预估会跳过；登记完成后立刻补一次"每章预计耗时"，给进度页算总时间。
+        if not voice_state.get("synth_estimate_per_chapter_sec"):
+            estimate = self._remote_voice_estimate_per_chapter(
+                base,
+                synth_book_id,
+                str(voice_state.get("voice_id") or ""),
+                float(voice_state.get("speed") or 1.0),
+                str(job.get("engine") or ""),
+            )
+            if estimate:
+                voice_state["synth_estimate_per_chapter_sec"] = estimate
         local_chapters = {
             int(row["index"]): row
             for row in identity.get("chapters") or []
@@ -5165,6 +5829,9 @@ class Library:
                     "speed": float(voice_state.get("speed") or 1.0),
                     "overwrite": False,
                     **({"engine": job["engine"]} if job.get("engine") else {}),
+                    **({"profile": job["profile"]} if job.get("profile") else {}),
+                    **({"format": job["format"]} if job.get("format") else {}),
+                    **({"bitrate": job["bitrate"]} if job.get("bitrate") else {}),
                 },
             )
             job_info = started.get("job") if isinstance(started.get("job"), dict) else {}
@@ -5239,6 +5906,8 @@ class Library:
                 "done": as_int((job_info or {}).get("done"), 0),
                 "total": as_int((job_info or {}).get("total"), 0),
                 "done_chapters": as_int((job_info or {}).get("done_chapters"), 0),
+                "done_chars": as_int((job_info or {}).get("done_chars"), 0),
+                "total_chars": as_int((job_info or {}).get("total_chars"), 0),
                 "total_chapters": len(synth_md5s),
                 "eta_sec": None,
                 "message": "",
@@ -5318,6 +5987,8 @@ class Library:
                             "done": done,
                             "total": total,
                             "done_chapters": done_chapters,
+                            "done_chars": as_int(info.get("done_chars"), 0),
+                            "total_chars": as_int(info.get("total_chars"), 0),
                             "eta_sec": (
                                 float(remote_eta) if remote_eta is not None else None
                             ),
@@ -6030,7 +6701,7 @@ class Library:
                     if value:
                         doc[key] = value
             if "reader" in payload and isinstance(payload.get("reader"), dict):
-                doc["reader"] = payload["reader"]
+                doc["reader"] = normalize_reader_settings(payload["reader"])
             doc["updated_at"] = now_iso()
             write_json_file(self.settings_file, doc)
             return doc
@@ -6588,6 +7259,12 @@ class Library:
             raise ApiError(500, "找不到 web/manage.html")
         return path.read_bytes()
 
+    def batch_html(self) -> bytes:
+        path = ROOT / "web" / "batch.html"
+        if not path.is_file():
+            raise ApiError(500, "找不到 web/batch.html")
+        return path.read_bytes()
+
 
 # ---------------------------------------------------------------------------
 # HTTP 层
@@ -6665,6 +7342,37 @@ class Handler(BaseHTTPRequestHandler):
             if path in ("/manage", "/library"):
                 self._send_bytes(self.library.manage_html(), "text/html; charset=utf-8")
                 return
+            if path in ("/batch", "/batch.html", "/studio"):
+                self._send_bytes(self.library.batch_html(), "text/html; charset=utf-8")
+                return
+            if path in ("/sentence-splitter.js", "/static/sentence-splitter.js"):
+                # 阅读器与后端共用同一份纯函数分句器；独立文件也方便 Node 测试对拍。
+                asset = ROOT / "web" / "sentence-splitter.js"
+                if not asset.is_file():
+                    raise ApiError(404, "找不到 sentence-splitter.js")
+                self._send_bytes(
+                    asset.read_bytes(),
+                    "application/javascript; charset=utf-8",
+                )
+                return
+            if path in ("/chapter-utils.js", "/static/chapter-utils.js"):
+                asset = ROOT / "web" / "chapter-utils.js"
+                if not asset.is_file():
+                    raise ApiError(404, "找不到 chapter-utils.js")
+                self._send_bytes(
+                    asset.read_bytes(),
+                    "application/javascript; charset=utf-8",
+                )
+                return
+            if path in ("/pause-settings.js", "/static/pause-settings.js"):
+                asset = ROOT / "web" / "pause-settings.js"
+                if not asset.is_file():
+                    raise ApiError(404, "找不到 pause-settings.js")
+                self._send_bytes(
+                    asset.read_bytes(),
+                    "application/javascript; charset=utf-8",
+                )
+                return
             if path == "/favicon.ico":
                 self._send_empty(HTTPStatus.NO_CONTENT)
                 return
@@ -6696,6 +7404,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/library/services":
                 self._send_json({"services": self.library.list_services()})
+                return
+            if path == "/api/library/synth-stats":
+                self._send_json(
+                    self.library.synth_stats(
+                        query.get("service_id") or "",
+                        query.get("limit") or 5,
+                    ),
+                    cache="no-store",
+                )
                 return
             if path == "/api/library/sync/active":
                 self._send_json(self.library.get_active_sync_job(), cache="no-store")
@@ -6817,6 +7534,11 @@ class Handler(BaseHTTPRequestHandler):
                     # 兼容用 GET 调用探测
                     self._send_json(self.library.probe_service(service_id))
                     return
+                if rest == ["reader", "options"]:
+                    self._send_json(
+                        self.library.reader_options(service_id), cache="no-store"
+                    )
+                    return
                 if rest == ["browse"]:
                     self._send_json(
                         self.library.browse_service(service_id), cache="no-store"
@@ -6849,6 +7571,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/library/books":
                 payload = self._read_json()
                 self._send_json(self.library.add_book(payload), 201)
+                return
+            if path == "/api/library/books/order":
+                payload = self._read_json()
+                self._send_json(self.library.set_book_order(payload))
                 return
             if path == "/api/library/upload":
                 self._handle_upload(query)
@@ -7044,34 +7770,64 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, f"只支持 {'/'.join(sorted(TEXT_EXTENSIONS))} 文本文件")
         safe = safe_filename(Path(base_name).stem) + suffix
         tmp = self._receive_to_file(MAX_UPLOAD_BODY, self.library.books_dir)
-        final = self.library.books_dir / safe
-        counter = 1
-        while final.exists():
-            final = self.library.books_dir / f"{safe_filename(Path(safe).stem)}-{counter}{suffix}"
-            counter += 1
         try:
-            os.replace(tmp, final)
+            matched, matched_by = self.library.match_uploaded_file(
+                tmp, query.get("name") or Path(safe).stem
+            )
+            if matched:
+                public = self.library.get_book_public(str(matched.get("id") or ""))
+                name = public.get("name") or matched.get("name") or matched.get("id") or ""
+                self._send_json(
+                    {
+                        "book": public,
+                        "file": public.get("book_path") or "",
+                        "added": False,
+                        "reused": True,
+                        "matched": True,
+                        "matched_by": matched_by,
+                        "message": (
+                            f"上传的电子书与书库中已有的《{name}》签名一致"
+                            f"（{matched_by}），按本地电子书处理"
+                        ),
+                    },
+                    200,
+                )
+                return
+            final = self.library.books_dir / safe
+            counter = 1
+            while final.exists():
+                final = self.library.books_dir / (
+                    f"{safe_filename(Path(safe).stem)}-{counter}{suffix}"
+                )
+                counter += 1
             try:
-                os.chmod(final, 0o644)
+                os.replace(tmp, final)
+                try:
+                    os.chmod(final, 0o644)
+                except OSError:
+                    pass
+            except OSError as exc:
+                tmp.unlink(missing_ok=True)
+                raise ApiError(500, f"保存文件失败：{exc}") from exc
+            try:
+                result = self.library.add_book({
+                    "name": query.get("name") or Path(safe).stem,
+                    "book_path": self.library.store_path(final),
+                    "audio_dir": query.get("audio_dir") or "",
+                })
+            except Exception:
+                try:
+                    final.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            result["file"] = self.library.store_path(final)
+            self._send_json(result, 201)
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
             except OSError:
                 pass
-        except OSError as exc:
-            tmp.unlink(missing_ok=True)
-            raise ApiError(500, f"保存文件失败：{exc}") from exc
-        try:
-            result = self.library.add_book({
-                "name": query.get("name") or Path(safe).stem,
-                "book_path": self.library.store_path(final),
-                "audio_dir": query.get("audio_dir") or "",
-            })
-        except Exception:
-            try:
-                final.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-        result["file"] = self.library.store_path(final)
-        self._send_json(result, 201)
 
     # ---- 请求体 ---------------------------------------------------------
 

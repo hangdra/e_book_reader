@@ -74,14 +74,16 @@ class SplitSentenceTests(unittest.TestCase):
         )
 
     def test_tail_quotes_follow_sentence(self) -> None:
-        self.assertEqual(bookid.split_sentences("“走吧。”他说。"), ["“走吧。”", "他说。"])
+        # R1：引号内的句号不切；引号外的“他说。”与引号同属一个韵律单元
+        self.assertEqual(bookid.split_sentences("“走吧。”他说。"), ["“走吧。”他说。"])
 
-    def test_ellipsis_is_not_always_a_break(self) -> None:
-        # 短句里的省略号不独立断句
+    def test_ellipsis_is_a_boundary_but_keeps_no_empty_segment(self) -> None:
+        # R5：省略号是边界标点，连续的省略号整体保留在句尾
         self.assertEqual(bookid.split_sentences("等……"), ["等……"])
-        # 长到 12 个有效字就断
-        text = "这是一句足够长的话用来测试省略号的断句规则……"
-        self.assertEqual(bookid.split_sentences(text), [text])
+        self.assertEqual(
+            bookid.split_sentences("前半句……后半句。"),
+            ["前半句……", "后半句。"],
+        )
 
     def test_empty(self) -> None:
         self.assertEqual(bookid.split_sentences(""), [])
@@ -151,7 +153,8 @@ class BookIdTests(unittest.TestCase):
         )
         result = bookid.book_identity_for(text, "测试书")
         self.assertEqual(result["book_id"], "bk_5ab9856413a36")
-        self.assertEqual(result["summary"]["book_md5"], "4c8d57848dad6be267c35f8b921e1602")
+        # 分句规则升级到 R1–R7 后，章节 / 书本 md5 随之更新
+        self.assertEqual(result["summary"]["book_md5"], "62f72b72a79b7dcdfddce1e7844a4808")
         self.assertEqual(result["summary"]["text_md5"], "87fb54e620277f9a66a9e34e8b40f339")
 
 

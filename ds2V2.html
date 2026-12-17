@@ -1052,6 +1052,8 @@
 <div class="drop" id="drop">松开以加载 TXT 文件</div>
 <input type="file" id="fileInput" accept=".txt,text/plain" hidden>
 
+<script src="sentence-splitter.js?v=2"></script>
+<script src="pause-settings.js"></script>
 <script>
 (function () {
   'use strict';
@@ -1179,6 +1181,15 @@
   /* 折叠状态：已折叠的卷索引 */
   let collapsedVols = new Set();
 
+  /* 句末停顿设置：书库管理页保存的 reader 设置；默认跟随服务端 manifest 的 pause_after_ms */
+  const PauseKit = (typeof window !== 'undefined' && window.PauseSettings) ? window.PauseSettings : null;
+  const pauseCfg = {
+    source: 'server',
+    pauses: PauseKit ? PauseKit.normalize(null) : {},
+    overrides: PauseKit ? PauseKit.normalizeOverrides(null, 'server') : {},
+    fetchedAt: 0
+  };
+
   /* 朗读状态 */
   const tts = {
     playing: false,
@@ -1205,7 +1216,11 @@
     chunk: -1,
     manifest: null,
     awaiting: false,       // 文件模式在等下一块生成
-    noSwitchUntil: 0       // 文件播放失败后一段时间内不要切回文件
+    noSwitchUntil: 0,      // 文件播放失败后一段时间内不要切回文件
+    fileSegPos: -1,        // 文件模式：当前正在播放的 segment 在 manifest.segments 中的下标
+    pauseWait: null,       // 文件模式句末停顿等待：{ until, timer, expired, next }
+    pauseRaf: 0,
+    pauseInterval: 0
   };
 
   const player = new Audio();
@@ -1381,6 +1396,32 @@
     }
   }
 
+  /* 句末停顿设置来自书库（settings.json 的 reader 字段），由书库管理页「朗读停顿」保存 */
+  function applyPauseSettingsDoc(doc) {
+    const r = doc && doc.reader;
+    if (!r || typeof r !== 'object') return;
+    if (r.pause_source === 'custom' || r.pause_source === 'server') {
+      pauseCfg.source = r.pause_source;
+    }
+    if (PauseKit && r.pauses) pauseCfg.pauses = PauseKit.normalize(r.pauses);
+    if (PauseKit) {
+      pauseCfg.overrides = PauseKit.normalizeOverrides(
+        r.pause_overrides, r.pause_source || pauseCfg.source
+      );
+    }
+  }
+
+  async function refreshPauseSettings(force) {
+    if (!LIB) return;
+    if (!force && pauseCfg.fetchedAt && Date.now() - pauseCfg.fetchedAt < 5000) return;
+    try {
+      const res = await fetch(libraryApi('/settings'), { cache: 'no-store' });
+      if (!res.ok) return;
+      applyPauseSettingsDoc(await res.json());
+      pauseCfg.fetchedAt = Date.now();
+    } catch (e) {}
+  }
+
   /* =========================================================
      3. 编码识别 / 分卷分章 / 分句
      ========================================================= */
@@ -1484,56 +1525,20 @@
     return { chapters, volumes };
   }
 
-  /* 句子切分：省略号不无条件断句（原有规则） */
-  const SENT_END = '。！？!?；;';
   const SENT_TAIL = '”’」』）)】》〉]｝}';
-  const ELLIPSIS = '…‥';
-  const MIN_ELLIPSIS_LEN = 12;
 
   function effectiveLen(s) {
     return s.replace(/[\s“”‘’"'「」『』（）()【】《》〈〉\[\]{}]/g, '').length;
   }
 
   function splitSentences(text) {
-    const out = [];
-    let buf = '';
-    const chars = Array.from(text);
-
-    for (let i = 0; i < chars.length; i++) {
-      const c = chars[i];
-      buf += c;
-
-      if (SENT_END.indexOf(c) >= 0) {
-        while (i + 1 < chars.length && SENT_END.indexOf(chars[i + 1]) >= 0) {
-          i++; buf += chars[i];
-        }
-        while (i + 1 < chars.length && SENT_TAIL.indexOf(chars[i + 1]) >= 0) {
-          i++; buf += chars[i];
-        }
-        if (buf.trim()) out.push(buf);
-        buf = '';
-        continue;
-      }
-
-      if (ELLIPSIS.indexOf(c) >= 0) {
-        while (i + 1 < chars.length && ELLIPSIS.indexOf(chars[i + 1]) >= 0) {
-          i++; buf += chars[i];
-        }
-        const nextIsEnd = (i + 1 < chars.length && SENT_END.indexOf(chars[i + 1]) >= 0);
-
-        if (!nextIsEnd && effectiveLen(buf) >= MIN_ELLIPSIS_LEN) {
-          while (i + 1 < chars.length && SENT_TAIL.indexOf(chars[i + 1]) >= 0) {
-            i++; buf += chars[i];
-          }
-          if (buf.trim()) out.push(buf);
-          buf = '';
-        }
-        continue;
-      }
+    // 与后端 web/sentence-splitter.js 使用同一套 R1–R7 规则：
+    // 引号 / 括号内部不切，数字、文件名、英文缩写保护，连续边界标点整体处理。
+    if (typeof SentenceSplitter !== 'undefined' && SentenceSplitter) {
+      return SentenceSplitter.splitTextToStrings(text);
     }
-
-    if (buf.trim()) out.push(buf);
-    return out.filter(s => s.trim());
+    // 脚本未加载时的保守兜底：只按行切，绝不拆引号内部。
+    return String(text || '').split(/\r\n|\r|\n/).map(s => s.trim()).filter(Boolean);
   }
 
   function tailChar(text) {
@@ -2794,7 +2799,11 @@
           libraryProgress: book.progress || null
         });
         toast('已从书库加载《' + book.name + '》');
-        tryLoadLibraryAudio(book).catch(() => {});
+        tryLoadLibraryAudio(book).catch(err => {
+          const msg = err && err.message ? err.message : String(err);
+          logGen('载入书库朗读数据失败：' + msg);
+          try { console.warn('载入书库朗读数据失败', err); } catch (e) {}
+        });
       } catch (err) {
         toast('打开失败：' + err.message);
       }
@@ -3418,17 +3427,16 @@
     tts.manifest = null;
     tts.mode = 'idle';
     tts.chunk = -1;
+    tts.fileSegPos = -1;
+    clearFilePauseWait();
+    stopFilePauseMonitor();
     haltAudio();
     hardCancel();
   }
 
   function pauseFor(text) {
-    const c = tailChar(text);
-    if (c === '…' || c === '‥') return 480;
-    if ('。！？!?'.indexOf(c) >= 0) return 300;
-    if (c === '；' || c === ';') return 200;
-    if ('，、：'.indexOf(c) >= 0) return 130;
-    return 100;
+    if (!PauseKit) return 220;
+    return PauseKit.pauseMs(text, pauseCfg.pauses);
   }
 
   function paraGap(prevIdx, nextIdx) {
@@ -3438,9 +3446,133 @@
     return 0;
   }
 
+  /* ---------- 文件模式句末停顿：新语料音频不含句末静音，由阅读器按设置插入 ---------- */
+  function fileSegmentPause(seg, manifest) {
+    if (!manifest || manifest.pause_in_audio !== false || !seg) return 0;
+    if (PauseKit && PauseKit.isOverridden(seg.text || '', pauseCfg.overrides)) {
+      return PauseKit.pauseMs(seg.text || '', pauseCfg.pauses);
+    }
+    return Math.max(0, Math.round(Number(seg.pause_after_ms) || 0));
+  }
+
+  function clearFilePauseWait() {
+    if (tts.pauseWait && tts.pauseWait.timer) clearTimeout(tts.pauseWait.timer);
+    tts.pauseWait = null;
+  }
+
+  function armFilePauseWait(w) {
+    if (!w) return;
+    const remain = Math.max(0, w.until - Date.now());
+    w.timer = setTimeout(() => {
+      if (tts.pauseWait !== w) return;
+      if (!tts.playing) { tts.pauseWait = null; return; }
+      if (tts.paused) { w.expired = true; return; }
+      tts.pauseWait = null;
+      w.next();
+    }, remain);
+  }
+
+  function startFilePauseWait(waitMs, next) {
+    clearFilePauseWait();
+    const w = { until: Date.now() + Math.max(0, waitMs), timer: 0, expired: false, next: next };
+    tts.pauseWait = w;
+    if (waitMs <= 0) {
+      tts.pauseWait = null;
+      next();
+      return;
+    }
+    armFilePauseWait(w);
+  }
+
+  function resumeFilePauseWait() {
+    const w = tts.pauseWait;
+    if (!w) return false;
+    if (w.expired || Date.now() >= w.until) {
+      tts.pauseWait = null;
+      w.next();
+    } else {
+      w.expired = false;
+      armFilePauseWait(w);
+    }
+    return true;
+  }
+
+  function stopFilePauseMonitor() {
+    if (tts.pauseRaf) { cancelAnimationFrame(tts.pauseRaf); tts.pauseRaf = 0; }
+    if (tts.pauseInterval) { clearInterval(tts.pauseInterval); tts.pauseInterval = 0; }
+  }
+
+  function startFilePauseMonitor() {
+    stopFilePauseMonitor();
+    if (tts.mode !== 'file') return;
+    const loop = () => {
+      if (tts.mode !== 'file') return;
+      tts.pauseRaf = requestAnimationFrame(loop);
+      filePauseTick();
+    };
+    tts.pauseRaf = requestAnimationFrame(loop);
+    tts.pauseInterval = setInterval(filePauseTick, 60);
+  }
+
+  function scheduleFileAdvance(pos, manifest) {
+    const segs = (manifest && manifest.segments) || [];
+    const seg = segs[pos];
+    if (!seg) return;
+    const waitMs = fileSegmentPause(seg, manifest);
+    const nextPos = pos + 1;
+    const advance = () => {
+      if (tts.mode !== 'file' || !tts.playing) return;
+      if (nextPos < segs.length) {
+        const next = segs[nextPos];
+        tts.fileSegPos = nextPos;
+        const nextIdx = Number(next.index);
+        if (Number.isFinite(nextIdx)) tts.idx = nextIdx;
+        highlightSentence(tts.idx);
+        updateTtsProgress();
+        try {
+          player.currentTime = Math.max(0, Number(next.start_ms) || 0) / 1000;
+        } catch (e) {}
+        player.play().catch(err => audioFallback(err));
+        return;
+      }
+      tts.fileSegPos = segs.length;
+      continueAfterChunk();
+    };
+    if (waitMs > 0) {
+      const endSec = (Number(seg.start_ms) || 0) / 1000 + (Number(seg.duration_ms) || 0) / 1000;
+      try { player.pause(); } catch (e) {}
+      try {
+        const dur = isFinite(player.duration) ? player.duration : 0;
+        player.currentTime = dur > 0 ? Math.min(endSec, Math.max(0, dur - 0.02)) : endSec;
+      } catch (e) {}
+      startFilePauseWait(waitMs, advance);
+    } else {
+      advance();
+    }
+  }
+
+  function filePauseTick() {
+    if (tts.mode !== 'file' || !tts.playing || tts.paused) return;
+    if (tts.pauseWait || tts.awaiting) return;
+    const manifest = tts.manifest;
+    if (!manifest || manifest.pause_in_audio !== false) return;
+    const segs = manifest.segments || [];
+    const pos = tts.fileSegPos;
+    if (pos == null || pos < 0 || pos >= segs.length) return;
+    if (player.readyState < 2) return;
+    const seg = segs[pos];
+    const endMs = Number(seg.start_ms || 0) + Number(seg.duration_ms || 0);
+    if (!(endMs > 0)) return;
+    if (player.currentTime * 1000 >= endMs - 8) {
+      scheduleFileAdvance(pos, manifest);
+    }
+  }
+
   async function startFilePlayback(idx) {
     const my = tts.session;
     const chapter = state.current;
+    clearFilePauseWait();
+    stopFilePauseMonitor();
     if (!localChapter(chapter) && !remoteVoiceMatchesSelection()) {
       startLive(idx);
       return;
@@ -3474,10 +3606,14 @@
       ? manifest.segments.find(s => s.index === idx) || manifest.segments[0]
       : null;
     const start = seg ? Math.max(0, seg.start_ms / 1000) : 0;
+    tts.fileSegPos = seg && manifest && manifest.segments
+      ? Math.max(0, manifest.segments.indexOf(seg))
+      : 0;
 
     player.src = url;
     player.playbackRate = tts.rate;
     player.volume = tts.volume;
+    if (manifest && manifest.pause_in_audio === false) startFilePauseMonitor();
 
     const begin = () => {
       if (my !== tts.session) return;
@@ -3496,10 +3632,13 @@
   }
 
   function startLive(idx) {
+    clearFilePauseWait();
+    stopFilePauseMonitor();
     tts.mode = 'live';
     tts.manifest = null;
     tts.chapter = state.current;
     tts.chunk = -1;
+    tts.fileSegPos = -1;
     tts.idx = idx;
     tts.awaiting = false;
     if (!SUPPORT_TTS) {
@@ -3657,10 +3796,25 @@
     const frac = Math.min(1, Math.max(0, (t - seg.start_ms) / dur));
     ttsFill.style.width = (((seg.index + frac) / total) * 100).toFixed(2) + '%';
     ttsInfo.textContent = Math.min(total, seg.index + 1) + '/' + total;
+    if (manifest.pause_in_audio === false) filePauseTick();
   }
 
   function onFileEnded() {
     if (tts.mode !== 'file' || !tts.playing || tts.paused) return;
+    const manifest = tts.manifest;
+    const segs = (manifest && manifest.segments) || [];
+    if (manifest && manifest.pause_in_audio === false && segs.length) {
+      if (tts.pauseWait) return;
+      if (tts.fileSegPos >= segs.length) return;
+      tts.fileSegPos = segs.length - 1;
+      scheduleFileAdvance(tts.fileSegPos, manifest);
+      return;
+    }
+    continueAfterChunk();
+  }
+
+  function continueAfterChunk() {
+    if (tts.mode !== 'file' || !tts.playing) return;
     const entry = localEntry(state.current) || pre.chapters.get(state.current);
     const next = nextChunkMeta(entry, tts.chunk + 1);
     if (next && next.ready) {
@@ -3715,6 +3869,7 @@
     if (!state.sentences.length) return;
     idx = Math.max(0, Math.min(state.sentences.length - 1, idx));
     openTtsBar();
+    await refreshPauseSettings();
     haltAll();
     lastHoveredSentence = null;
 
@@ -3762,7 +3917,9 @@
     const my = ++tts.session;
     updatePlayBtn();
     if (tts.mode === 'file') {
-      if (tts.awaiting) {
+      if (resumeFilePauseWait()) {
+        // 正在等待句末停顿时被用户暂停：恢复剩余停顿或立即继续下一句
+      } else if (tts.awaiting) {
         tryContinueAwaiting();
       } else {
         player.play().catch(err => audioFallback(err));
@@ -6546,7 +6703,10 @@
   });
 
   $('#genThis').addEventListener('click', () => {
-    startGen([state.current], $('#genOverwrite').checked);
+    // 按钮文案已经显示“重新生成本章”时，必须强制覆盖；再依赖“覆盖已生成”
+    // 复选框会出现“点重新生成却跳过全部段”的假动作。
+    const overwrite = row0Ready() ? true : $('#genOverwrite').checked;
+    startGen([state.current], overwrite);
   });
   $('#genNext').addEventListener('click', () => {
     startGen(chapterRange(state.current, 20), $('#genOverwrite').checked);
@@ -7028,6 +7188,8 @@
 
   loadSettings();
   applySettings(false);
+  applyPauseSettingsDoc(LIB && LIB.settings);
+  refreshPauseSettings(true);
   loadAiVoiceNames();
   setInterval(() => syncPlaybackHighlight(false), 500);
   setInterval(updateBookmarkRelativeTimes, 30000);

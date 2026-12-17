@@ -279,9 +279,11 @@ class VoicesPipelineTests(unittest.TestCase):
         with mock.patch.object(server.threading, "Thread", FakeThread):
             result = self.library.start_voices_sync("book-1", {
                 "service_id": "svc",
+                "profile": "m4a-48",
                 "voices": [{"voice_id": "v1", "chapters": [0, 1]}],
             })
         plan = result["job"]["voices"][0]
+        self.assertEqual(result["job"]["profile"], "m4a-48")
         # 第 0 章本地已经完整（2/2 块）跳过；第 1 章本地只有 1/2 块，
         # 仍需进入下载任务补齐剩余分块。
         self.assertEqual([task["index"] for task in plan["tasks"]], [1])
