@@ -913,7 +913,7 @@
       <div class="gen-book" id="genSvc">服务：—</div>
       <div class="gen-summary" id="genSummary">还没有预生成数据</div>
       <div class="gen-progress"><div class="gen-fill" id="genFill"></div></div>
-      <div class="gen-line" id="genLine">还没有预生成数据：播放时会先用浏览器语音，同时后台生成。</div>
+      <div class="gen-line" id="genLine">当前音色还没有预生成数据：播放时先逐段实时合成；生成本章可为当前音色补充语料。</div>
       <div class="gen-dir" id="genDir">存储：尚未登记</div>
       <div class="gen-warn" id="genWarn" hidden></div>
 
@@ -939,8 +939,7 @@
       </div>
       <div class="gen-dir" id="genFormatInfo" title="新合成的块按这个类型落盘；已生成的历史块不会被改写"></div>
       <div class="gen-estimate" id="genEstimate" title="按当前音色 / 语速 / 生成类型预估本章与整书剩余部分的合成耗时和语料体积"></div>
-      <label class="gen-check"><input type="checkbox" id="genAuto" checked> 播放时自动预取下一章（剩余 &gt;30s 整章合成，否则逐句预热）</label>
-      <label class="gen-check"><input type="checkbox" id="genOverwrite"> 覆盖已生成（换音色/改语速后用）</label>
+      <label class="gen-check"><input type="checkbox" id="genAuto" checked> 播放时自动预取下一章（本章剩余 &gt;60s 整章合成）</label>
 
       <div class="gen-btns">
         <button class="mini" id="genThis">生成本章</button>
@@ -1076,6 +1075,12 @@
   const WIDTH_MIN = 560;
   const WIDTH_MAX = 2400;
   const SUPPORT_TTS = ('speechSynthesis' in window) && ('SpeechSynthesisUtterance' in window);
+  const NO_LOCAL_READALOUD_HINT = '没找到本地朗读数据，使用浏览器语音，如需断网流畅朗读，请下载本书的离线语音。';
+  const LIVE_TTS_MAX_CHARS_FALLBACK = 4096;
+  const LIVE_PREFETCH_REMAIN_MS = 60000;
+  const LIVE_TTS_TIMEOUT_MIN_MS = 20000;
+  const LIVE_TTS_TIMEOUT_MAX_MS = 180000;
+  const LIVE_TTS_TIMEOUT_PER_CHAR_MS = 250;
 
   const API_FALLBACK = 'http://127.0.0.1:8787';
   const SVC_DEFAULT_PORT = 8787;
@@ -1083,7 +1088,7 @@
   const SVC_HISTORY_KEY = 'novel.serviceHistory';
   const SHELF_HIDDEN_KEY = 'novel.shelfHidden';
   const AI_VOICE_NAMES_KEY = 'novel.aiVoiceNames';
-  const VOICE_SOURCE_LABEL = { recorded:'录制', uploaded:'上传', random:'随机', designed:'设计', preset:'预置' };
+  const VOICE_SOURCE_LABEL = { recorded:'录制', uploaded:'上传', random:'随机', designed:'设计', preset:'预置', data:'朗读数据' };
   const BOOKMARK_LS_PREFIX = 'novel.bookmarks.';
   const BOOKMARK_BACKUP_PREFIX = 'novel.bookmarksBackup.';
   const BOOKMARK_TOMBSTONE_PREFIX = 'novel.bookmarksDeleted.';
@@ -1127,7 +1132,8 @@
     chapterMap: new Map(),
     uiSig: '',
     pollTimer: null,
-    readerConfig: { settings: {}, profiles: [] }
+    readerConfig: { settings: {}, profiles: [] },
+    ttsMaxChars: 0
   };
 
   /* 本地读音目录（File System Access API 镜像，可选） */
@@ -1208,13 +1214,27 @@
     voiceJobs: new Map(),       // 章 idx -> Promise：避免同一章重复读分段索引
     voiceSyncToken: 0,
     voicePinned: false,         // 用户手动选过 AI 音色：换章时保持，不自动切回其它音色
+    pinnedKind: '',             // 手动选择类型：local / ai / browser
+    browserPicked: false,       // 用户手动选了浏览器语音：本次不改成本地音色
+    readMode: '',               // 本次朗读条会话的朗读来源：'' | local | browser | ai
+    hintAllowed: false,         // 本次会话允许提示「改用浏览器语音」
+    fallbackHintShown: false,   // 本次会话已提示过浏览器回退（关闭朗读条后重置）
+    libraryAudioTask: null,     // 书库本地语料载入 Promise：第一次朗读前等它完成再选音色
     libraryAudioChecked: false, // 书库本地语料已尝试载入（避免远程音色抢在本地多音色之前）
     voiceOptSig: '',
     retries: 0,
     mode: 'idle',          // idle | file | live
-    liveKind: 'none',      // live 模式：ai=朗读服务逐句合成，browser=浏览器语音
+    liveKind: 'none',      // live 模式：ai=朗读服务逐段合成，browser=浏览器语音
     liveAudio: new Map(),  // "章:句" -> { promise, url, controller }：逐句合成缓存/预取
-    liveReady: false,      // AI 逐句模式：当前句音频是否已经装进 player
+    liveChunks: new Map(), // "章:段号" -> { promise, url, controller }：逐段合成缓存
+    livePlan: null,        // 当前章的逐段合成计划：{ chapter, voiceId, chunks, synthDone }
+    liveGenToken: 0,       // 逐段合成链代号；停止 / 重播 / 换章时自增以取消旧链
+    liveChunkId: -1,       // 当前正在播放的逐段块号
+    awaitingCorpus: false, // 正在等待下载服务端语料（播放挂起）
+    corpusWaitMsg: '',     // 当前「正在下载/合成…」提示
+    prefetchPending: new Map(), // 章 -> Promise：避免同一章重复提交整章预取
+    prefetchQueued: new Set(),  // 等待当前整章任务完成后再提交的章
+    liveReady: false,      // AI 逐段模式：当前段音频是否已经装进 player
     chapter: -1,
     chunk: -1,
     manifest: null,
@@ -1371,8 +1391,6 @@
     renderSvcQuick();
     const auto = $('#genAuto');
     if (auto) auto.checked = localStorage.getItem('novel.autoGen') !== '0';
-    const ov = $('#genOverwrite');
-    if (ov) ov.checked = localStorage.getItem('novel.genOverwrite') === '1';
     const speedSel = $('#genSpeed');
     if (speedSel) speedSel.value = String(svc.speed);
   }
@@ -2150,8 +2168,7 @@
     params.set('speed', String(svc.speed || 1));
     if (profile && profile.id) params.set('profile', profile.id);
     params.set('chapter', String(state.current || 0));
-    const overwrite = $('#genOverwrite');
-    params.set('overwrite', overwrite && overwrite.checked ? '1' : '0');
+    params.set('overwrite', '0');
     params.set('probe', '1');
     return '/api/v1/reader/books/' + encodeURIComponent(state.bookId) +
       '/estimate?' + params.toString();
@@ -2279,8 +2296,7 @@
       svc.voiceId || '',
       svc.speed || 1,
       profile.id,
-      ($('#genOverwrite') && $('#genOverwrite').checked) ? '1' : '0',
-      estimateStoredCounts(svc.status)
+      estimateStoredCounts(statusForSelectedVoice())
     ].join('|');
     if (!force && sig === gen.estimateSig) {
       renderGenEstimate();
@@ -2313,6 +2329,12 @@
       profiles: data.profiles || [],
       ffmpeg_available: !!data.ffmpeg_available
     };
+    /* 逐段合成时要保证单次 text 不超过朗读服务的上限（/api/v1/system/info 的 max_chars） */
+    try {
+      const info = await apiJson('/api/v1/system/info', { timeout: 5000 });
+      const maxChars = Number(info && info.max_chars);
+      if (isFinite(maxChars) && maxChars > 0) svc.ttsMaxChars = Math.floor(maxChars);
+    } catch (e) {}
     renderFormatSelect();
     return data;
   }
@@ -2604,6 +2626,11 @@
     const dataVoiceId = dataVoice ? String(dataVoice.voice_id || '') : '';
     const dataVoiceIsCurrent = !!(currentDataVoice && dataVoiceId);
     const list = aiVoiceList();
+    const nameCounts = {};
+    list.forEach(v => {
+      const n = String(v.voice_name || v.voice_id || '');
+      nameCounts[n] = (nameCounts[n] || 0) + 1;
+    });
     if (!dataVoice && !list.length) {
       sel.innerHTML = '<option value="" disabled>（未找到朗读数据）</option>' +
         '<option value="" disabled>（服务未连接 / 无音色）</option>';
@@ -2620,17 +2647,18 @@
       const src = isData
         ? (dataVoiceIsCurrent ? '当前朗读数据' : '书库朗读数据')
         : (VOICE_SOURCE_LABEL[v.source] || v.source || '');
-      const label = (v.voice_name || v.voice_id) + (src ? ' · ' + src : '');
+      const base = String(v.voice_name || v.voice_id || '');
+      const dupSuffix = nameCounts[base] > 1 ? ' · #' + String(v.voice_id || '').slice(-4) : '';
+      const label = base + dupSuffix + (src ? ' · ' + src : '');
       return '<option value="' + esc(v.voice_id) + '">' + esc(label) + '</option>';
     }).join('');
-    /* 朗读数据里的音色：服务端没连/已删也要能看到 */
-    if (svc.voiceId && !list.some(v => v.voice_id === svc.voiceId)) {
-      html += '<option value="' + esc(svc.voiceId) + '">' + esc(aiVoiceName(svc.voiceId)) + '</option>';
-    }
     sel.innerHTML = html;
     let want = svc.voiceId;
-    if (dataVoiceId && (!want || !list.some(v => v.voice_id === want))) want = dataVoiceId;
-    if (!want && list.length) want = list[0].voice_id;
+    if (!want || !list.some(v => String(v.voice_id) === String(want))) {
+      want = dataVoiceId && list.some(v => String(v.voice_id) === String(dataVoiceId))
+        ? dataVoiceId
+        : (list[0] ? list[0].voice_id : '');
+    }
     sel.value = want || '';
     sel.title = dataVoice
       ? (dataVoiceIsCurrent ? '当前章节朗读数据使用的音色：' : '书库朗读数据使用的音色：') +
@@ -2803,10 +2831,14 @@
           libraryProgress: book.progress || null
         });
         toast('已从书库加载《' + book.name + '》');
-        tryLoadLibraryAudio(book).catch(err => {
+        const audioTask = tryLoadLibraryAudio(book);
+        tts.libraryAudioTask = audioTask;
+        audioTask.catch(err => {
           const msg = err && err.message ? err.message : String(err);
           logGen('载入书库朗读数据失败：' + msg);
           try { console.warn('载入书库朗读数据失败', err); } catch (e) {}
+        }).finally(() => {
+          if (tts.libraryAudioTask === audioTask) tts.libraryAudioTask = null;
         });
       } catch (err) {
         toast('打开失败：' + err.message);
@@ -2913,30 +2945,45 @@
   /* =========================================================
      8. 预生成状态
      ========================================================= */
+  /* 远程预生成数据必须按当前选中的 AI 音色取，不能拿到服务端默认音色 */
+  function remoteVoiceQuery() {
+    return svc.voiceId ? '?voice=' + encodeURIComponent(svc.voiceId) : '';
+  }
+
   function statusUrl() {
-    return '/api/v1/reader/books/' + encodeURIComponent(state.bookId) + '/status';
+    return '/api/v1/reader/books/' + encodeURIComponent(state.bookId) + '/status' + remoteVoiceQuery();
   }
 
   function chapterUrl(idx) {
-    return '/api/v1/reader/books/' + encodeURIComponent(state.bookId) + '/chapters/' + idx;
+    return '/api/v1/reader/books/' + encodeURIComponent(state.bookId) + '/chapters/' + idx +
+      remoteVoiceQuery();
   }
 
   function chunkAudioUrl(idx, chunk) {
     return '/api/v1/reader/books/' + encodeURIComponent(state.bookId) +
-      '/chapters/' + idx + '/chunks/' + chunk + '/audio';
+      '/chapters/' + idx + '/chunks/' + chunk + '/audio' + remoteVoiceQuery();
   }
 
   function chunkManifestUrl(idx, chunk) {
     return '/api/v1/reader/books/' + encodeURIComponent(state.bookId) +
-      '/chapters/' + idx + '/chunks/' + chunk + '/manifest';
+      '/chapters/' + idx + '/chunks/' + chunk + '/manifest' + remoteVoiceQuery();
   }
 
   function rebuildChapterMap() {
     const map = new Map();
-    if (svc.status) {
-      for (const row of svc.status.chapters || []) map.set(row.index, row);
+    const st = statusForSelectedVoice();
+    if (st) {
+      for (const row of st.chapters || []) map.set(row.index, row);
     }
     svc.chapterMap = map;
+  }
+
+  /* 朗读服务的 /status 在找不到指定音色时会回退到默认音色；这种状态不属于当前选择 */
+  function statusForSelectedVoice() {
+    const st = svc.status;
+    if (!st) return null;
+    if (!svc.voiceId || !st.voice_id) return st;
+    return String(st.voice_id) === String(svc.voiceId) ? st : null;
   }
 
   function chapterRow(idx) {
@@ -2964,6 +3011,18 @@
       ready: true,
       done: 0
     };
+  }
+
+  function localChunkAt(idx, voiceId) {
+    if (voiceId && (!pre.local || String(pre.local.voiceId || '') !== String(voiceId))) return null;
+    const loc = localChapter(idx);
+    if (!loc) return null;
+    const chunks = loc.chunks || [];
+    return chunks.find(c => {
+      const first = Number(c.first) || 0;
+      const count = Number(c.count) || 0;
+      return idx >= first && idx < first + count;
+    }) || null;
   }
 
   async function refreshStatus() {
@@ -3091,7 +3150,7 @@
     });
   }
 
-  async function startGen(indices, overwrite) {
+  async function startGen(indices) {
     if (!svc.online) { toast('服务未连接，先启动服务或改设置里的服务地址'); return; }
     if (!state.bookId) { toast('还没有加载书籍'); return; }
     try {
@@ -3103,7 +3162,8 @@
         chapters: order,
         voice_id: svc.voiceId || null,
         speed: svc.speed,
-        overwrite: !!overwrite
+        /* 不同音色 / 语速在朗读服务里是独立版本：补齐缺失块即可，绝不覆盖其它版本 */
+        overwrite: false
       });
       gen.job = job;
       if (job.already_running) {
@@ -3233,6 +3293,9 @@
       await refreshStatus();
       await refreshChapterChunks(state.current, false);
       if (before !== jobSig()) updatePregenUI(true);
+      if (tts.playing && autoPrefetchEnabled()) {
+        maybePrefetchNextChapter({}).catch(() => {});
+      }
       maybeSwitchToPregen();
       if (tts.awaiting) await tryContinueAwaiting();
       const job = svc.status && svc.status.job;
@@ -3266,14 +3329,29 @@
 
   async function refreshChapterChunks(idx, force) {
     if (!svc.online || !state.bookId) return null;
+    if (!remoteVoiceMatchesSelection()) return null;
     const row = chapterRow(idx);
     if (!row || localChapter(idx)) return null;
     const cached = pre.chapters.get(idx);
-    if (!force && cached && cached.done === row.chunks_done) return cached;
+    if (cached && svc.voiceId && cached.voice_id &&
+        String(cached.voice_id) !== String(svc.voiceId)) {
+      pre.chapters.delete(idx);
+    } else if (!force && cached && cached.done === row.chunks_done) {
+      return cached;
+    }
     try {
       const data = await apiJson(chapterUrl(idx));
+      /* 朗读服务的章节接口在找不到指定音色时会回退到服务端默认音色：
+         这里必须核对返回的实际音色，避免把别的音色的块当成当前音色缓存。 */
+      const wanted = String(svc.voiceId || '');
+      const got = String((data && data.voice_id) || '');
+      if (wanted && got && got !== wanted) {
+        pre.chapters.delete(idx);
+        return null;
+      }
       const entry = {
         source: 'server',
+        voice_id: got || wanted,
         chunks: data.chunks || [],
         total: data.chunks_total || 0,
         ready: !!data.ready,
@@ -3283,6 +3361,7 @@
       pre.chapters.set(idx, entry);
       return entry;
     } catch (err) {
+      pre.chapters.delete(idx);
       return null;
     }
   }
@@ -3292,13 +3371,24 @@
   }
 
   async function ensureChapterChunks(idx, force) {
-    const loc = localEntry(idx);
-    if (loc) return loc;
+    const selectedVoice = selectedLiveVoiceId();
+    const localVoiceMismatch = !!(selectedVoice && pre.local && pre.local.voiceId &&
+      String(pre.local.voiceId) !== String(selectedVoice));
+    if (!localVoiceMismatch) {
+      /* 当前激活的本地语料必须就是选中的音色，不能拿别的音色冒充 */
+      const loc = localEntry(idx);
+      if (loc) return loc;
+    }
     if (!remoteVoiceMatchesSelection()) {
       return { source: 'server', chunks: [], total: 0, ready: false, done: 0 };
     }
     const cached = pre.chapters.get(idx);
-    if (cached && !force) return cached;
+    if (cached && svc.voiceId && cached.voice_id &&
+        String(cached.voice_id) !== String(svc.voiceId)) {
+      pre.chapters.delete(idx);
+    } else if (cached && !force) {
+      return cached;
+    }
     const row = chapterRow(idx);
     if (!row) return { source: 'server', chunks: [], total: 0, ready: false, done: 0 };
     if (!row.ready && row.chunks_done <= 0) {
@@ -3365,16 +3455,32 @@
       try { if (entry && entry.url) URL.revokeObjectURL(entry.url); } catch (e) {}
     }
     tts.liveAudio.clear();
+    resetLiveParagraphState();
   }
 
   function pruneLiveAudio(keepChapter) {
     for (const [key, entry] of Array.from(tts.liveAudio.entries())) {
       const ch = parseInt(key.split(':')[0], 10);
       if (Number.isFinite(ch) && ch < keepChapter) {
+        try { if (entry && entry.timer) clearTimeout(entry.timer); } catch (e) {}
         try { if (entry && entry.controller) entry.controller.abort(); } catch (e) {}
         try { if (entry && entry.url) URL.revokeObjectURL(entry.url); } catch (e) {}
         tts.liveAudio.delete(key);
       }
+    }
+    for (const [key, entry] of Array.from(tts.liveChunks.entries())) {
+      const ch = parseInt(key.split(':')[0], 10);
+      if (Number.isFinite(ch) && ch < keepChapter) {
+        try { if (entry && entry.controller) entry.controller.abort(); } catch (e) {}
+        try { if (entry && entry.url) URL.revokeObjectURL(entry.url); } catch (e) {}
+        tts.liveChunks.delete(key);
+      }
+    }
+    if (tts.livePlan && tts.livePlan.chapter < keepChapter) {
+      tts.liveGenToken++;
+      tts.livePlan = null;
+      tts.liveChunkId = -1;
+      tts.liveReady = false;
     }
   }
 
@@ -3448,6 +3554,384 @@
     }
   }
 
+  /* =========================================================
+     9c. 逐段实时合成：按段落切块（单块不超过服务端上限）+ 整章预取
+     ========================================================= */
+  function liveTextChars(text) {
+    return Array.from(String(text || '')).length;
+  }
+
+  function liveTextLimit() {
+    const n = Number(svc.ttsMaxChars);
+    if (isFinite(n) && n > 0) return Math.max(1, Math.floor(n));
+    return LIVE_TTS_MAX_CHARS_FALLBACK;
+  }
+
+  function liveVoiceName(voiceId) {
+    const id = String(voiceId || '');
+    const known = tts.knownAiVoices.get(id);
+    if (known && known.voice_name) return known.voice_name;
+    const corpus = findLocalCorpus(id);
+    if (corpus && corpus.voiceName) return corpus.voiceName;
+    return id;
+  }
+
+  function voiceCorpusWaitText(voiceId) {
+    const name = String(liveVoiceName(voiceId) || voiceId || '');
+    const base = name.replace(/音色$/, '');
+    return '正在下载/合成' + base + '音色朗读语料，完成后会立即开始朗读。';
+  }
+
+  function showCorpusWaitPrompt(voiceId) {
+    const msg = voiceCorpusWaitText(voiceId);
+    tts.corpusWaitMsg = msg;
+    setModeLine(msg);
+    toast(msg, 12000);
+    return msg;
+  }
+
+  function clearCorpusWaitPrompt() {
+    const msg = tts.corpusWaitMsg;
+    tts.corpusWaitMsg = '';
+    if (!msg) return;
+    const el = $('#toast');
+    if (el && el.textContent === msg) el.classList.remove('show');
+  }
+
+  function autoPrefetchEnabled() {
+    const el = $('#genAuto');
+    return !el || !!el.checked;
+  }
+
+  /* 与 renderChapter 的段落 / 句子切分保持一致：一行就是一个段落 */
+  function chapterParagraphs(chapterIdx) {
+    const chapter = state.chapters[chapterIdx];
+    if (!chapter) return [];
+    const out = [];
+    let sentOffset = 0;
+    const lines = String(chapter.text || '').split(/\r\n|\r|\n/);
+    for (const line of lines) {
+      const t = line.trim();
+      if (!t) continue;
+      const sents = splitSentences(t).filter(s => String(s || '').trim());
+      if (!sents.length) continue;
+      out.push({ first: sentOffset, sentences: sents.map(s => String(s).trim()) });
+      sentOffset += sents.length;
+    }
+    return out;
+  }
+
+  /* 从第 fromIdx 句开始，把正文切成段落块；同一块不跨段落，单块字符数 <= maxChars */
+  function buildLiveParagraphChunks(chapterIdx, fromIdx, maxChars) {
+    const limit = Math.max(1, Number(maxChars) || liveTextLimit());
+    const from = Math.max(0, Number(fromIdx) || 0);
+    const out = [];
+    for (const para of chapterParagraphs(chapterIdx)) {
+      const end = para.first + para.sentences.length;
+      if (end <= from) continue;
+      const localStart = Math.max(0, from - para.first);
+      let piece = [];
+      let chars = 0;
+      const flush = () => {
+        if (!piece.length) return;
+        out.push({
+          id: out.length,
+          first: piece[0].index,
+          last: piece[piece.length - 1].index,
+          text: piece.map(s => s.text).join(''),
+          sentences: piece.map(s => ({ index: s.index, text: s.text }))
+        });
+        piece = [];
+        chars = 0;
+      };
+      for (let i = localStart; i < para.sentences.length; i++) {
+        const text = para.sentences[i];
+        const idx = para.first + i;
+        const count = liveTextChars(text);
+        if (count > limit) {
+          flush();
+          const charsArr = Array.from(text);
+          for (let off = 0; off < charsArr.length; off += limit) {
+            const part = charsArr.slice(off, off + limit).join('').trim();
+            if (!part) continue;
+            out.push({
+              id: out.length,
+              first: idx,
+              last: idx,
+              text: part,
+              sentences: [{ index: idx, text: part }]
+            });
+          }
+          continue;
+        }
+        if (piece.length && chars + count > limit) flush();
+        piece.push({ index: idx, text: text });
+        chars += count;
+      }
+      flush();
+    }
+    return out;
+  }
+
+  function liveChunkEstimateMs(text) {
+    return Math.max(500, Math.round(liveTextChars(text) * 220));
+  }
+
+  function liveChunkKey(chapter, id) {
+    return String(chapter) + ':' + String(id);
+  }
+
+  function liveChunkDurationMs(entry, chunk) {
+    if (entry && Number(entry.durationMs) > 0) return Number(entry.durationMs);
+    if (chunk && Number(chunk.durationMs) > 0) return Number(chunk.durationMs);
+    return liveChunkEstimateMs(chunk && chunk.text);
+  }
+
+  function resetLiveParagraphState() {
+    tts.liveGenToken++;
+    for (const entry of tts.liveChunks.values()) {
+      try { if (entry && entry.timer) clearTimeout(entry.timer); } catch (e) {}
+      try { if (entry && entry.controller) entry.controller.abort(); } catch (e) {}
+      try { if (entry && entry.url) URL.revokeObjectURL(entry.url); } catch (e) {}
+    }
+    tts.liveChunks.clear();
+    tts.livePlan = null;
+    tts.liveChunkId = -1;
+    tts.liveReady = false;
+  }
+
+  function releaseLiveChunk(chapter, id) {
+    const key = liveChunkKey(chapter, id);
+    const entry = tts.liveChunks.get(key);
+    if (!entry) return;
+    tts.liveChunks.delete(key);
+    try { if (entry.url) URL.revokeObjectURL(entry.url); } catch (e) {}
+  }
+
+  function ensureLiveChunk(chapter, chunk, voiceId) {
+    const key = liveChunkKey(chapter, chunk.id);
+    const existing = tts.liveChunks.get(key);
+    if (existing) return existing.promise;
+    const controller = new AbortController();
+    const entry = { controller: controller, url: '', promise: null, durationMs: 0, chunk: chunk };
+    const timeoutMs = Math.min(
+      LIVE_TTS_TIMEOUT_MAX_MS,
+      Math.max(LIVE_TTS_TIMEOUT_MIN_MS, liveTextChars(chunk.text) * LIVE_TTS_TIMEOUT_PER_CHAR_MS)
+    );
+    const timer = setTimeout(() => {
+      entry.timedOut = true;
+      try { controller.abort(); } catch (e) {}
+    }, timeoutMs);
+    entry.timer = timer;
+    entry.promise = (async () => {
+      try {
+        const res = await fetch(apiUrl('/api/v1/tts'), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            text: chunk.text,
+            voice_id: voiceId,
+            speed: svc.speed,
+            format: 'wav',
+            cache: true,
+            auto_markup: true
+          }),
+          signal: controller.signal,
+          cache: 'no-store'
+        });
+        if (!res.ok) {
+          let msg = res.status + ' ' + res.statusText;
+          try {
+            const data = await res.json();
+            msg = data.detail || data.message || msg;
+          } catch (e) {}
+          throw new Error(String(msg));
+        }
+        const dur = parseFloat(res.headers.get('x-tts-duration') || '');
+        if (isFinite(dur) && dur > 0) entry.durationMs = Math.round(dur * 1000);
+        const blob = await res.blob();
+        if (!blob || !blob.size) throw new Error('朗读服务返回空音频');
+        if (!entry.durationMs) entry.durationMs = liveChunkEstimateMs(chunk.text);
+        chunk.durationMs = entry.durationMs;
+        entry.url = URL.createObjectURL(blob);
+        return entry;
+      } catch (err) {
+        if (entry.timedOut) {
+          const timeout = new Error('合成超时（朗读服务无响应）');
+          timeout.timeout = true;
+          throw timeout;
+        }
+        throw err;
+      } finally {
+        clearTimeout(timer);
+        entry.timer = 0;
+      }
+    })();
+    entry.promise.catch(() => {
+      if (tts.liveChunks.get(key) === entry) tts.liveChunks.delete(key);
+    });
+    tts.liveChunks.set(key, entry);
+    return entry.promise;
+  }
+
+  function startLiveParagraphSynthesis(plan, voiceId) {
+    let chain = Promise.resolve();
+    plan.chunks.forEach((chunk, index) => {
+      chain = chain.then(async () => {
+        if (plan.synthStopped) return;
+        if (plan.token !== tts.liveGenToken || tts.livePlan !== plan) return;
+        const entry = await ensureLiveChunk(plan.chapter, chunk, voiceId);
+        if (plan.token !== tts.liveGenToken || tts.livePlan !== plan) return;
+        chunk.durationMs = liveChunkDurationMs(entry, chunk);
+        if (index === plan.chunks.length - 1) {
+          plan.synthDone = true;
+          onLiveChapterSynthesized(plan);
+        }
+      }).catch(err => {
+        if (plan.token !== tts.liveGenToken || tts.livePlan !== plan) return;
+        plan.synthStopped = true;
+        plan.synthError = err;
+        onLiveSynthFailed(plan, err);
+      });
+    });
+    plan.chain = chain;
+  }
+
+  function onLiveSynthFailed(plan, err) {
+    const msg = err && err.message ? err.message : '未知错误';
+    logGen('实时逐段合成失败：' + msg);
+  }
+
+  function liveRemainingMs(plan) {
+    if (!plan || !plan.chunks || !plan.chunks.length) return 0;
+    let current = plan.chunks.findIndex(c => c.id === tts.liveChunkId);
+    if (current < 0) {
+      current = plan.chunks.findIndex(c => tts.idx >= c.first && tts.idx <= c.last);
+    }
+    if (current < 0) current = 0;
+    let remain = 0;
+    for (let i = current; i < plan.chunks.length; i++) {
+      const chunk = plan.chunks[i];
+      let duration = liveChunkDurationMs(null, chunk);
+      if (i === current && tts.mode === 'live' && tts.liveKind === 'ai' && tts.liveReady) {
+        const played = Math.max(0, Number(player.currentTime) || 0) * 1000;
+        duration = Math.max(0, duration - played);
+      }
+      remain += duration;
+    }
+    return remain;
+  }
+
+  function onLiveChapterSynthesized(plan) {
+    if (!plan || tts.livePlan !== plan) return;
+    if (!tts.playing || state.current !== plan.chapter) return;
+    if (!autoPrefetchEnabled()) return;
+    const remain = liveRemainingMs(plan);
+    if (!(remain > 60000)) return;
+    const next = plan.chapter + 1;
+    if (next >= state.chapters.length) return;
+    requestWholeChapterPrefetch(next, { reason: '本章剩余 >60s' }).catch(() => {});
+  }
+
+  async function playLiveParagraphChunk(plan, chunkIndex, my) {
+    if (!plan || my !== tts.session || !tts.playing) return;
+    if (tts.livePlan !== plan) return;
+    if (tts.paused) return;
+    const chunk = plan.chunks[chunkIndex];
+    if (!chunk) {
+      tts.idx = state.sentences.length;
+      updateTtsProgress();
+      setTimeout(() => {
+        if (my === tts.session && tts.playing && !tts.paused && tts.mode === 'live') onChapterEnd();
+      }, 120);
+      return;
+    }
+    if (plan.synthStopped && !tts.liveChunks.has(liveChunkKey(plan.chapter, chunk.id))) {
+      const msg = plan.synthError && plan.synthError.message ? plan.synthError.message : '合成失败';
+      logGen('实时逐段合成失败（' + msg + '），改用浏览器语音');
+      toast('AI 音色「' + liveVoiceName(plan.voiceId) + '」合成失败（' + msg +
+        '），已改用浏览器语音继续朗读；可切换其它音色或重启朗读服务', 6000);
+      startBrowserLive(tts.idx, { skipAutoGen: true });
+      return;
+    }
+    tts.mode = 'live';
+    tts.liveKind = 'ai';
+    tts.liveChunkId = chunk.id;
+    tts.liveReady = false;
+    tts.idx = chunk.first;
+    highlightSentence(chunk.first);
+    updateTtsProgress();
+    setModeLine('AI 音色实时逐段合成 · 第 ' + (chunk.first + 1) + '/' +
+      (state.sentences.length || 0) + ' 句');
+    let entry;
+    try {
+      entry = await ensureLiveChunk(plan.chapter, chunk, plan.voiceId);
+    } catch (err) {
+      if (my !== tts.session || tts.livePlan !== plan) return;
+      const msg = err && err.message ? err.message : '未知错误';
+      logGen('实时逐段合成失败（' + msg + '），改用浏览器语音');
+      toast('AI 音色「' + liveVoiceName(plan.voiceId) + '」合成失败（' + msg +
+        '），已改用浏览器语音继续朗读；可切换其它音色或重启朗读服务', 6000);
+      startBrowserLive(tts.idx, { skipAutoGen: true });
+      return;
+    }
+    if (my !== tts.session || !tts.playing || tts.paused || tts.livePlan !== plan) return;
+    if (tts.mode !== 'live' || tts.liveKind !== 'ai') return;
+    chunk.durationMs = liveChunkDurationMs(entry, chunk);
+    tts.awaitingCorpus = false;
+    clearCorpusWaitPrompt();
+    player.src = entry.url;
+    player.playbackRate = tts.rate;
+    player.volume = tts.volume;
+    tts.liveReady = true;
+    player.play().catch(err => liveAudioFallback(err));
+  }
+
+  function playCurrentLiveParagraph(my) {
+    const plan = tts.livePlan;
+    if (!plan || !plan.chunks.length) {
+      startLive(Math.max(0, tts.idx));
+      return;
+    }
+    let index = plan.chunks.findIndex(c => c.id === tts.liveChunkId);
+    if (index < 0) index = plan.chunks.findIndex(c => tts.idx >= c.first && tts.idx <= c.last);
+    if (index < 0) index = 0;
+    playLiveParagraphChunk(plan, index, my);
+  }
+
+  function startLiveAiParagraph(chapter, idx, my, voiceId) {
+    resetLiveParagraphState();
+    const chunks = buildLiveParagraphChunks(chapter, idx, liveTextLimit());
+    if (!chunks.length) {
+      startBrowserLive(idx);
+      return;
+    }
+    const plan = {
+      chapter: chapter,
+      voiceId: voiceId,
+      startIdx: idx,
+      chunks: chunks,
+      token: tts.liveGenToken,
+      synthDone: false,
+      synthStopped: false,
+      chain: null
+    };
+    tts.livePlan = plan;
+    tts.mode = 'live';
+    tts.liveKind = 'ai';
+    tts.chapter = chapter;
+    tts.chunk = -1;
+    tts.fileSegPos = -1;
+    tts.idx = idx;
+    tts.awaiting = false;
+    tts.liveReady = false;
+    setModeLine('AI 音色实时逐段合成');
+    showCorpusWaitPrompt(voiceId);
+    startPolling();
+    startLiveParagraphSynthesis(plan, voiceId);
+    playLiveParagraphChunk(plan, 0, my).catch(() => {});
+  }
+
   async function chapterFullyReady(chapter, entry) {
     const loc = localChapter(chapter);
     if (loc) {
@@ -3487,49 +3971,99 @@
     return remain;
   }
 
-  async function prefetchWholeChapter(idx) {
-    if (!svc.online || !state.bookId || jobRunning()) return;
+  /* 当前章是否已经完整合成（本地 / 远程当前音色 / 本次逐段合成的整章） */
+  async function chapterAlreadySynthesized(idx) {
+    const loc = localChapter(idx);
+    if (loc && await chapterFullyReady(idx, localEntry(idx))) return true;
+    if (tts.livePlan && tts.livePlan.chapter === idx && tts.livePlan.synthDone) return true;
+    if (!svc.online) return false;
+    if (!remoteVoiceMatchesSelection()) return false;
     const row = chapterRow(idx);
-    if (row && row.ready) return;
-    try {
-      await ensureRegistered();
-      const meta = bookDataVoiceMeta();
-      const voiceId = svc.voiceId || (meta && meta.voice_id) || null;
-      const job = await postJson('/api/v1/reader/books/' + encodeURIComponent(state.bookId) + '/job', {
-        chapters: [idx],
-        voice_id: voiceId,
-        speed: svc.speed,
-        overwrite: false
-      });
-      gen.job = job;
-      if (!job.already_running) {
-        logGen('预取第 ' + (idx + 1) + ' 章（剩余 >30s，整章合成，' + (job.total || 0) + ' 段）');
-      }
-      await refreshStatus();
-      startPolling();
-    } catch (err) {
-      logGen('预取下一章失败：' + err.message);
-    }
+    if (row && row.ready) return true;
+    const entry = pre.chapters.get(idx);
+    if (entry && await chapterFullyReady(idx, entry)) return true;
+    return false;
   }
 
-  async function maybePrefetchNextChapter() {
+  /* 把一整章交给朗读服务后台合成。最多只允许领先当前章两章。 */
+  async function requestWholeChapterPrefetch(idx, opts) {
+    if (!svc.online || !state.bookId) return null;
+    if (!autoPrefetchEnabled()) return null;
+    if (tts.readMode === 'browser' || tts.browserPicked || tts.pinnedKind === 'browser') return null;
+    idx = Number(idx);
+    if (!Number.isFinite(idx) || idx < 0 || idx >= state.chapters.length) return null;
+    if (idx <= state.current) return null;
+    if (idx > state.current + 2) return null;
+    const pending = tts.prefetchPending.get(idx);
+    if (pending) return pending;
+    const bookId = state.bookId;
+    const task = (async () => {
+      try {
+        if (await chapterAlreadySynthesized(idx)) return null;
+        if (jobRunning()) {
+          if (!tts.prefetchQueued.has(idx)) {
+            tts.prefetchQueued.add(idx);
+            setTimeout(() => {
+              tts.prefetchQueued.delete(idx);
+              if (!tts.playing) return;
+              requestWholeChapterPrefetch(idx, opts).catch(() => {});
+            }, 1800);
+          }
+          return null;
+        }
+        await ensureRegistered();
+        if (!tts.playing || state.bookId !== bookId) return null;
+        if (await chapterAlreadySynthesized(idx)) return null;
+        const meta = bookDataVoiceMeta();
+        const voiceId = svc.voiceId || (meta && meta.voice_id) || null;
+        const job = await postJson('/api/v1/reader/books/' + encodeURIComponent(bookId) + '/job', {
+          chapters: [idx],
+          voice_id: voiceId,
+          speed: svc.speed,
+          overwrite: false
+        });
+        gen.job = job;
+        if (!job.already_running) {
+          const reason = (opts && opts.reason) || '';
+          logGen('预取第 ' + (idx + 1) + ' 章' + (reason ? '（' + reason + '）' : '') +
+            '：整章合成，' + (job.total || 0) + ' 段');
+        }
+        await refreshStatus();
+        startPolling();
+        return job;
+      } catch (err) {
+        logGen('预取第 ' + (idx + 1) + ' 章失败：' + (err && err.message ? err.message : err));
+        return null;
+      }
+    })();
+    tts.prefetchPending.set(idx, task);
+    try { return await task; } finally { tts.prefetchPending.delete(idx); }
+  }
+
+  async function prefetchWholeChapter(idx) {
+    return requestWholeChapterPrefetch(idx, { reason: '本章剩余 >60s' });
+  }
+
+  async function maybePrefetchNextChapter(opts) {
     if (!svc.online || !state.bookId) return;
-    const autoEl = $('#genAuto');
-    if (autoEl && !autoEl.checked) return;
+    if (tts.readMode === 'browser' || tts.browserPicked || tts.pinnedKind === 'browser') return;
+    /* 自动选择的本地音色仍保持离线优先；手动选定的 AI 音色（含本地音色）才自动预取 */
+    if (tts.readMode === 'local' && !tts.pinnedKind) return;
+    if (!autoPrefetchEnabled()) return;
     const chapter = state.current;
     const next = chapter + 1;
     if (next >= state.chapters.length) return;
-    if (localChapter(next) && await chapterFullyReady(next, localEntry(next))) return;
-    const nextRow = chapterRow(next);
-    if (nextRow && nextRow.ready) return;
+    if (!(await chapterAlreadySynthesized(chapter))) return;
+    const atStart = !!(opts && opts.atStart);
+    if (atStart) {
+      /* 进入新章第一句：本章已经合成完，就把下一章整章交给服务端合成 */
+      await requestWholeChapterPrefetch(next, { reason: '下一章已合成，自动预取' });
+      return;
+    }
     const entry = localEntry(chapter) || pre.chapters.get(chapter);
-    if (!entry || !(await chapterFullyReady(chapter, entry))) return;
-    const remain = await chapterRemainingMs(chapter, tts.idx, entry);
-    if (remain == null) return;
-    if (remain > 30000) {
-      await prefetchWholeChapter(next);
-    } else {
-      prewarmNextChapterLive(next, 2);
+    const remain = entry ? await chapterRemainingMs(chapter, tts.idx, entry) : null;
+    if (remain != null && remain > LIVE_PREFETCH_REMAIN_MS) {
+      await requestWholeChapterPrefetch(next, { reason: '本章剩余 >60s' });
     }
   }
 
@@ -3588,6 +4122,69 @@
   /* =========================================================
      10. 播放核心：分块文件播放 + 浏览器语音兜底
      ========================================================= */
+  /* 一次朗读条打开期间共用一套朗读设置：换章 / 自动续读不重新提示，也不改回别的音色 */
+  function resetReadingSession() {
+    tts.readMode = '';
+    tts.hintAllowed = false;
+    tts.fallbackHintShown = false;
+  }
+
+  function notifyLocalFallback() {
+    if (!tts.hintAllowed || tts.fallbackHintShown) return false;
+    tts.fallbackHintShown = true;
+    toast(NO_LOCAL_READALOUD_HINT, 5200);
+    return true;
+  }
+
+  function beginReadingSession(idx) {
+    if (tts.readMode) return;
+    tts.hintAllowed = !tts.browserPicked;
+    if (tts.browserPicked || tts.pinnedKind === 'browser') {
+      tts.browserPicked = true;
+      tts.pinnedKind = 'browser';
+      tts.hintAllowed = false;
+      tts.readMode = 'browser';
+      return;
+    }
+    /* 手动选过 AI 音色：沿用这个选择（本地有数据仍优先播本地，没有则实时合成） */
+    if (tts.pinnedKind === 'ai') {
+      tts.readMode = 'ai';
+      return;
+    }
+    if (tts.pinnedKind === 'local') {
+      const picked = findLocalCorpus(svc.voiceId);
+      if (picked) {
+        activateLocalCorpus(picked);
+        tts.readMode = 'local';
+        return;
+      }
+      /* 换书后原来的本地音色不存在了：退回下面按本章本地数据自动选择 */
+      tts.pinnedKind = '';
+      tts.voicePinned = false;
+    } else if (tts.voicePinned) {
+      const picked = findLocalCorpus(svc.voiceId);
+      if (picked) {
+        activateLocalCorpus(picked);
+        tts.readMode = 'local';
+        return;
+      }
+      if (svc.voiceId) {
+        tts.pinnedKind = 'ai';
+        tts.readMode = 'ai';
+        return;
+      }
+    }
+
+    /* 没手动选过音色：优先用本章有本地语料的音色；本章完全没有才回退浏览器 */
+    const corpus = localCorpusForChapter(idx);
+    if (corpus) {
+      activateLocalCorpus(corpus);
+      tts.readMode = 'local';
+      return;
+    }
+    tts.readMode = 'browser';
+  }
+
   function openTtsBar() {
     if (ttsBar.hidden) {
       ttsBar.hidden = false;
@@ -3619,7 +4216,8 @@
       ttsInfo.textContent = '0/0';
       return;
     }
-    if (tts.mode === 'file' && player.duration) return;   // timeupdate 更平滑
+    if ((tts.mode === 'file' || (tts.mode === 'live' && tts.liveKind === 'ai' && tts.liveReady)) &&
+        player.duration) return;   // timeupdate 更平滑
     const cur = Math.min(tts.idx, total);
     ttsFill.style.width = (cur / total * 100).toFixed(2) + '%';
     ttsInfo.textContent = cur + '/' + total;
@@ -3638,6 +4236,8 @@
   function haltAll() {
     tts.session++;
     tts.awaiting = false;
+    tts.awaitingCorpus = false;
+    clearCorpusWaitPrompt();
     tts.manifest = null;
     tts.mode = 'idle';
     tts.liveKind = 'none';
@@ -3646,6 +4246,7 @@
     tts.fileSegPos = -1;
     clearFilePauseWait();
     stopFilePauseMonitor();
+    resetLiveParagraphState();
     haltAudio();
     hardCancel();
   }
@@ -3787,6 +4388,7 @@
   async function startFilePlayback(idx) {
     const my = tts.session;
     const chapter = state.current;
+    clearCorpusWaitPrompt();
     clearFilePauseWait();
     stopFilePauseMonitor();
     if (!localChapter(chapter) && !remoteVoiceMatchesSelection()) {
@@ -3857,19 +4459,41 @@
     tts.fileSegPos = -1;
     tts.idx = idx;
     tts.awaiting = false;
+    /* 浏览器语音：直接回退；已选 AI 音色（包括本地语料缺本章）则走逐段实时合成 */
+    if (tts.readMode === 'browser' || tts.browserPicked || tts.pinnedKind === 'browser') {
+      startBrowserLive(idx);
+      return;
+    }
+    const voiceId = selectedLiveVoiceId();
+    if (voiceId && svc.online && LIB && state.libraryId && !localChunkAt(idx, voiceId)) {
+      const my = tts.session;
+      downloadVoiceChapterIfAvailable(voiceId, state.current, my).then(() => {
+        if (my !== tts.session) return;
+        if (localChunkAt(idx, voiceId)) {
+          startFilePlayback(idx).then(() => {
+            if (my === tts.session) maybePrefetchNextChapter().catch(() => {});
+          }).catch(() => {});
+          return;
+        }
+        if (canLiveAi()) startLiveAiParagraph(state.current, idx, my, voiceId);
+        else startBrowserLive(idx);
+      }).catch(() => {});
+      return;
+    }
     if (canLiveAi()) {
-      tts.liveKind = 'ai';
-      setModeLine('AI 音色实时逐句合成');
-      startPolling();
-      playLiveAi(idx);
+      /* 原逐句模式（AI 音色实时逐句合成）已升级为逐段流水线 */
+      startLiveAiParagraph(state.current, idx, tts.session, voiceId);
       return;
     }
     startBrowserLive(idx);
   }
 
-  function startBrowserLive(idx) {
+  function startBrowserLive(idx, opts) {
     tts.mode = 'live';
     tts.liveKind = 'browser';
+    tts.awaitingCorpus = false;
+    clearCorpusWaitPrompt();
+    resetLiveParagraphState();
     try { player.pause(); } catch (e) {}
     try { player.removeAttribute('src'); player.load(); } catch (e) {}
     tts.manifest = null;
@@ -3883,11 +4507,18 @@
       toast('浏览器不支持语音朗读，且本章还没有预生成音频');
       return;
     }
+    notifyLocalFallback();
     ensureVoices();
-    const autoOn = !$('#genAuto') || $('#genAuto').checked;
-    setModeLine(autoOn
-      ? '浏览器语音 · 后台同时生成中（完成后自动切换 AI 音色）'
-      : '浏览器语音 · 本章未预生成（可在 ⚡ 里生成）');
+    const localOnly = tts.readMode === 'local' || tts.readMode === 'browser';
+    const autoOn = !localOnly && !(opts && opts.skipAutoGen) &&
+      (!$('#genAuto') || $('#genAuto').checked);
+    setModeLine(localOnly
+      ? (tts.readMode === 'browser' && tts.browserPicked
+        ? '浏览器语音'
+        : '浏览器语音 · 未找到本章本地朗读数据（可在书库管理下载本书离线语音）')
+      : (autoOn
+        ? '浏览器语音 · 后台同时生成中（完成后自动切换 AI 音色）'
+        : '浏览器语音 · 本章未预生成（可在 ⚡ 里生成）'));
     if (autoOn) maybeAutoGenerate(state.current);
     startPolling();
     speakCurrent();
@@ -4020,9 +4651,12 @@
   }
 
   function trySwitchToPregen() {
+    if (tts.readMode === 'local' || tts.readMode === 'browser') return false;
     if (tts.mode === 'live' && tts.playing && !tts.paused) {
       if (Date.now() < tts.noSwitchUntil) return false;
       const entry = pre.chapters.get(state.current) || null;
+      if (entry && svc.voiceId && entry.voice_id &&
+          String(entry.voice_id) !== String(svc.voiceId)) return false;
       const chunk = chunkForSentence(entry, tts.idx);
       if (chunk) {
         logGen('本章已生成到当前段，切换到 AI 音色');
@@ -4034,9 +4668,14 @@
   }
 
   function maybeSwitchToPregen() {
+    if (tts.readMode === 'local' || tts.readMode === 'browser') return;
     if (tts.mode !== 'live' || !tts.playing || tts.paused) return;
+    /* 逐段实时合成模式会一直按当前计划读到本章末，不能因为后台刚好有块就重头切换 */
+    if (tts.liveKind === 'ai' && tts.livePlan) return;
     if (Date.now() < tts.noSwitchUntil) return;
     const entry = pre.chapters.get(state.current);
+    if (entry && svc.voiceId && entry.voice_id &&
+        String(entry.voice_id) !== String(svc.voiceId)) return;
     const chunk = chunkForSentence(entry, tts.idx);
     if (chunk) {
       logGen('当前段已生成，切换到 AI 音色');
@@ -4053,8 +4692,45 @@
     startLive(Math.max(0, tts.idx));
   }
 
+  function liveParagraphTimeUpdate() {
+    const plan = tts.livePlan;
+    if (!plan) return;
+    const chunk = plan.chunks.find(c => c.id === tts.liveChunkId);
+    if (!chunk) return;
+    const total = state.sentences.length || 1;
+    const durMs = liveChunkDurationMs(null, chunk);
+    const playedMs = Math.max(0, Number(player.currentTime) || 0) * 1000;
+    const frac = durMs > 0 ? Math.min(1, playedMs / durMs) : 0;
+    const totalChars = chunk.sentences.reduce((sum, s) => sum + liveTextChars(s.text), 0) || 1;
+    let target = frac * totalChars;
+    let consumed = 0;
+    let seg = chunk.sentences[chunk.sentences.length - 1];
+    let segFrac = 0;
+    for (const s of chunk.sentences) {
+      const count = liveTextChars(s.text);
+      if (target <= consumed + count || s === chunk.sentences[chunk.sentences.length - 1]) {
+        seg = s;
+        segFrac = count > 0 ? Math.min(1, Math.max(0, (target - consumed) / count)) : 0;
+        break;
+      }
+      consumed += count;
+    }
+    if (seg && seg.index !== tts.idx) {
+      tts.idx = seg.index;
+      highlightSentence(seg.index);
+    }
+    const idx = seg ? seg.index : chunk.first;
+    ttsFill.style.width = (((Math.min(total - 1, idx) + segFrac) / total) * 100).toFixed(2) + '%';
+    ttsInfo.textContent = Math.min(total, idx + 1) + '/' + total;
+  }
+
   function onTimeUpdate() {
-    if (tts.mode !== 'file' || !tts.playing) return;
+    if (!tts.playing || tts.paused) return;
+    if (tts.mode === 'live' && tts.liveKind === 'ai') {
+      if (tts.liveReady) liveParagraphTimeUpdate();
+      return;
+    }
+    if (tts.mode !== 'file') return;
     const manifest = tts.manifest;
     if (!manifest || !manifest.segments || !manifest.segments.length) return;
     const t = player.currentTime * 1000;
@@ -4080,23 +4756,33 @@
   function onFileEnded() {
     if (tts.mode === 'live' && tts.liveKind === 'ai') {
       if (!tts.playing) return;
-      const chapter = state.current;
-      const doneIdx = tts.idx;
-      releaseLiveAudio(chapter, doneIdx);
-      const nextIdx = doneIdx + 1;
-      if (nextIdx >= state.sentences.length) {
+      const plan = tts.livePlan;
+      if (!plan || !plan.chunks.length) {
+        startBrowserLive(Math.max(0, tts.idx));
+        return;
+      }
+      const doneId = tts.liveChunkId;
+      releaseLiveChunk(plan.chapter, doneId);
+      let nextIndex = plan.chunks.findIndex(c => c.id === doneId) + 1;
+      if (nextIndex <= 0) {
+        nextIndex = plan.chunks.findIndex(c => tts.idx >= c.first && tts.idx <= c.last) + 1;
+      }
+      if (nextIndex >= plan.chunks.length) {
         const my = tts.session;
         tts.idx = state.sentences.length;
+        tts.liveReady = false;
         updateTtsProgress();
         setTimeout(() => {
           if (my === tts.session && tts.playing && tts.mode === 'live') onChapterEnd();
         }, 120);
         return;
       }
-      tts.idx = nextIdx;
+      const next = plan.chunks[nextIndex];
+      tts.liveChunkId = next.id;
+      tts.liveReady = false;
+      tts.idx = next.first;
       updateTtsProgress();
-      if (trySwitchToPregen()) return;
-      playLiveAi(nextIdx);
+      playLiveParagraphChunk(plan, nextIndex, tts.session).catch(() => {});
       return;
     }
     if (tts.mode !== 'file' || !tts.playing || tts.paused) return;
@@ -4123,28 +4809,26 @@
       return;
     }
     if (next) {
-      if (canLiveAi()) {
-        tts.idx = next.first;
-        updateTtsProgress();
-        setModeLine('后续段还没有预生成，改用 AI 逐句合成');
-        startLive(next.first);
-        return;
-      }
-      tts.awaiting = true;
       tts.idx = next.first;
       updateTtsProgress();
-      setModeLine('等待第 ' + (next.index + 1) + ' 段生成…（后台继续生成，完成后自动续播）');
-      startPolling();
-      if (!jobRunning()) maybeAutoGenerate(state.current);
+      /* 后续段没有本地 / 远程数据：继续走下载服务端语料或逐段实时合成 */
+      startLive(next.first);
       return;
     }
-    /* 本地数据只覆盖了前半章：剩下的句子改用实时逐句合成接着读，不要直接跳章 */
+    /* 本地数据只覆盖了前半章：剩下的句子改用实时逐段合成接着读，不要直接跳章 */
     const loc = localChapter(state.current);
     if (loc && loc.complete === false && Number(loc.covered) < state.sentences.length) {
       tts.idx = Math.max(0, Number(loc.covered) || 0);
       updateTtsProgress();
-      setModeLine('本地音频已播完，后面用 AI 逐句合成（无服务时用浏览器语音）');
-      logGen('本地数据只覆盖到第 ' + tts.idx + ' 句，其余用实时逐句合成续播');
+      if (tts.readMode === 'browser' || tts.browserPicked || tts.pinnedKind === 'browser') {
+        setModeLine('本地音频已播完，后面用浏览器语音续播');
+        logGen('本地数据只覆盖到第 ' + tts.idx + ' 句，其余用浏览器语音续播');
+        startBrowserLive(tts.idx);
+        return;
+      } else {
+        setModeLine('本地音频已播完，后面用 AI 逐段合成（无服务时用浏览器语音）');
+        logGen('本地数据只覆盖到第 ' + tts.idx + ' 句，其余用实时逐段合成续播');
+      }
       startLive(tts.idx);
       return;
     }
@@ -4180,6 +4864,9 @@
     if (!state.sentences.length) return;
     idx = Math.max(0, Math.min(state.sentences.length - 1, idx));
     openTtsBar();
+    /* 刚进入 / 继续阅读时书库本地语料还在载入：等它载完再决定用哪个音色，避免误走浏览器语音 */
+    const audioTask = tts.libraryAudioTask;
+    if (audioTask) { try { await audioTask; } catch (e) {} }
     await refreshPauseSettings();
     haltAll();
     lastHoveredSentence = null;
@@ -4192,18 +4879,70 @@
     updatePlayBtn();
     updateTtsProgress();
     highlightSentence(idx);
+    beginReadingSession(idx);
+    tts.awaitingCorpus = false;
 
-    let entry = null;
-    try { entry = await ensureChapterChunks(state.current); } catch (e) { entry = null; }
-    if (my !== tts.session) return;
-
-    const chunk = chunkForSentence(entry, idx);
-    if (chunk) {
-      await startFilePlayback(idx);
-      maybePrefetchNextChapter().catch(() => {});
-    } else {
-      startLive(idx);
+    if (tts.readMode === 'browser' || tts.browserPicked || tts.pinnedKind === 'browser') {
+      startBrowserLive(idx);
+      return;
     }
+
+    const voiceId = selectedLiveVoiceId();
+
+    /* 1. 当前音色本地有这一句所在块：直接播本地 */
+    if (localChunkAt(idx, voiceId)) {
+      await startFilePlayback(idx);
+      if (my !== tts.session) return;
+      afterPlaybackStarted(idx).catch(() => {});
+      return;
+    }
+
+    if (voiceId && svc.online) {
+      /* 2. 本地没有、书库服务端有：只下载已有语料（不触发服务端合成），下载完成后立即朗读 */
+      if (LIB && state.libraryId) {
+        await downloadVoiceChapterIfAvailable(voiceId, state.current, my);
+        if (my !== tts.session) return;
+        if (localChunkAt(idx, voiceId)) {
+          await startFilePlayback(idx);
+          if (my !== tts.session) return;
+          afterPlaybackStarted(idx).catch(() => {});
+          return;
+        }
+      }
+      /* 3. 服务端已有可直接播放的远程块（独立模式，或下载未覆盖到这一句） */
+      let entry = null;
+      try { entry = await ensureChapterChunks(state.current); } catch (e) { entry = null; }
+      if (my !== tts.session) return;
+      const chunk = chunkForSentence(entry, idx);
+      if (chunk) {
+        await startFilePlayback(idx);
+        if (my !== tts.session) return;
+        afterPlaybackStarted(idx).catch(() => {});
+        return;
+      }
+      /* 4. 服务端也没有数据：逐段落调用 POST /api/v1/tts 边合成边播 */
+      if (canLiveAi()) {
+        startLiveAiParagraph(state.current, idx, my, voiceId);
+        return;
+      }
+    } else {
+      let entry = null;
+      try { entry = await ensureChapterChunks(state.current); } catch (e) { entry = null; }
+      if (my !== tts.session) return;
+      const chunk = chunkForSentence(entry, idx);
+      if (chunk) {
+        await startFilePlayback(idx);
+        if (my !== tts.session) return;
+        afterPlaybackStarted(idx).catch(() => {});
+        return;
+      }
+    }
+
+    startBrowserLive(idx);
+  }
+
+  function afterPlaybackStarted(idx) {
+    maybePrefetchNextChapter({ atStart: idx === 0 }).catch(() => {});
   }
 
   function startSpeaking() {
@@ -4228,14 +4967,21 @@
     tts.paused = false;
     const my = ++tts.session;
     updatePlayBtn();
+    if (tts.awaitingCorpus) {
+      /* 等待下载服务端语料时被暂停：恢复后重新走一次选音色 / 下载 / 逐段合成流程 */
+      tts.awaitingCorpus = false;
+      playFrom(tts.idx);
+      return;
+    }
     if (tts.mode === 'file' || (tts.mode === 'live' && tts.liveKind === 'ai')) {
       if (tts.mode === 'file' && resumeFilePauseWait()) {
         // 正在等待句末停顿时被用户暂停：恢复剩余停顿或立即继续下一句
       } else if (tts.mode === 'file' && tts.awaiting) {
         tryContinueAwaiting();
       } else if (tts.mode === 'live' && tts.liveKind === 'ai' && !tts.liveReady) {
-        // 暂停时当前句还在合成（还没装进 player）：恢复时重新发起/复用同一句的缓存
-        playLiveAi(tts.idx);
+        // 暂停时当前段还在合成（还没装进 player）：恢复时复用同一段的合成任务
+        if (tts.livePlan) playCurrentLiveParagraph(my);
+        else playFrom(tts.idx);
       } else {
         player.play().catch(err => (tts.mode === 'live' ? liveAudioFallback(err) : audioFallback(err)));
       }
@@ -4379,6 +5125,11 @@
   function aiVoiceList() {
     const rank = dataVoiceRank();
     const rankMap = new Map(rank.map((id, i) => [id, i]));
+    const localVoices = localVoiceList();
+    const localIds = new Set(localVoices.map(v => String(v.voiceId || '')).filter(Boolean));
+    const serviceIds = new Set((svc.voices || [])
+      .map(v => String((v && v.voice_id) || ''))
+      .filter(Boolean));
     const out = [];
     const seen = new Set();
     let order = 0;
@@ -4391,12 +5142,15 @@
     for (const v of svc.voices) {
       push(v && v.voice_id, (v && (v.name || v.voice_name)) || '', (v && v.source) || '');
     }
+    /* 本地有语料的 AI 音色也保留（即使当前朗读服务列表里没有） */
+    localVoices.forEach(c => push(c.voiceId, c.voiceName || aiVoiceName(c.voiceId), 'data'));
     tts.knownAiVoices.forEach(v => {
-      if (v && v.voice_id) push(v.voice_id, v.voice_name, '');
+      if (!v || !v.voice_id) return;
+      const id = String(v.voice_id);
+      /* 历史记住的音色只有在当前服务可选、或本地确实有语料时才显示 */
+      if (!serviceIds.has(id) && !localIds.has(id)) return;
+      push(id, v.voice_name, localIds.has(id) && !serviceIds.has(id) ? 'data' : '');
     });
-    const cur = chapterVoiceMeta(state.current);
-    if (cur && cur.voice_id) push(cur.voice_id, cur.voice_name, 'data');
-    tts.dataVoiceIds.forEach(id => push(id, aiVoiceName(id), 'data'));
     out.sort((a, b) => {
       const ra = rankMap.has(a.voice_id) ? rankMap.get(a.voice_id) : 1e9;
       const rb = rankMap.has(b.voice_id) ? rankMap.get(b.voice_id) : 1e9;
@@ -4430,6 +5184,45 @@
     return found;
   }
 
+  /* 全部本地语料（含没有单独 voice_id 的旧目录） */
+  function localCorpora() {
+    const out = [];
+    const seen = new Set();
+    const add = c => {
+      if (!c) return;
+      const key = String(c.key || c.voiceId || '') || 'active';
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push(c);
+    };
+    add(pre.local);
+    pre.voices.forEach(add);
+    return out;
+  }
+
+  function localCorpusHasChapter(corpus, idx) {
+    return !!(corpus && corpus.chapters && corpus.chapters.has(idx));
+  }
+
+  /* 本章有本地语料的音色：当前音色优先，其次任何有本章数据的本地音色 */
+  function localCorpusForChapter(idx) {
+    if (localCorpusHasChapter(pre.local, idx)) return pre.local;
+    const wanted = findLocalCorpus(svc.voiceId);
+    if (localCorpusHasChapter(wanted, idx)) return wanted;
+    return localCorpora().find(c => localCorpusHasChapter(c, idx)) || null;
+  }
+
+  function activateLocalCorpus(corpus) {
+    if (!corpus) return false;
+    if (pre.local && pre.local.key === corpus.key) return true;
+    setActiveLocalCorpus(corpus);
+    renderVoiceSelects();
+    renderVoiceOptions();
+    updateVoiceSelectTitle();
+    updatePregenUI(true);
+    return true;
+  }
+
   function activeLocalVoiceMeta() {
     if (!pre.local || !pre.local.voiceId) return null;
     return {
@@ -4440,9 +5233,8 @@
 
   /* 服务端预生成数据只对应一个音色；选了别的音色时不能拿它冒充 */
   function remoteVoiceMatchesSelection() {
-    const remote = remoteDataVoiceId();
-    if (!remote) return true;
-    return !svc.voiceId || String(remote) === String(svc.voiceId);
+    if (!svc.status || !svc.voiceId) return true;
+    return !!statusForSelectedVoice();
   }
 
   function chapterHasReadaloud(idx) {
@@ -4469,6 +5261,14 @@
   }
 
   /* 切换到某个本地音色的语料；没有该音色时清空本地语料（不会拿别的音色顶替） */
+  function resetChapterVoiceCache() {
+    pre.chapters.clear();
+    pre.manifests.clear();
+    tts.voiceByChapter.clear();
+    tts.voiceJobs.clear();
+    tts.voiceSyncToken++;
+  }
+
   function setActiveLocalCorpus(corpus) {
     if (pre.local === corpus) return;
     clearLiveAudio();
@@ -4570,7 +5370,7 @@
       if (corpus) {
         sel.title = '本地音色「' + aiVoiceName(id) + '」 · 本地共 ' + corpus.chapters.size + ' 章' +
           (active ? ' · 当前使用' : '') +
-          (hasChapter ? ' · 本章有该音色音频' : ' · 本章没有该音色音频（会改用浏览器语音或实时合成）');
+          (hasChapter ? ' · 本章有该音色音频' : ' · 本章没有该音色音频（会下载服务端语料或实时合成）');
       } else if (remote && String(remote) === String(id)) {
         sel.title = '朗读服务里的音色「' + aiVoiceName(id) + '」' +
           (chapterHasReadaloud(state.current) ? ' · 本章可播放' : ' · 本章还没有该音色的远程数据');
@@ -4613,9 +5413,11 @@
     const selectedId = String(svc.voiceId || '');
     const remoteVoiceId = remoteDataVoiceId();
     const ai = aiVoiceList().filter(v => !localIds.has(String(v.voice_id)));
-    if (selectedId && !localIds.has(selectedId) && !ai.some(v => String(v.voice_id) === selectedId)) {
-      ai.unshift({ voice_id: selectedId, voice_name: aiVoiceName(selectedId), source: 'selected' });
-    }
+    const aiNameCounts = {};
+    ai.forEach(v => {
+      const n = String(v.voice_name || v.voice_id || '');
+      aiNameCounts[n] = (aiNameCounts[n] || 0) + 1;
+    });
     const browsers = tts.voices || [];
     const hasData = chapterHasReadaloud(state.current);
     const localSig = localVoices.map(c => [
@@ -4625,6 +5427,7 @@
     ].join('\u0001')).join('\u0002');
     const sig = state.current + '\u0003' + (hasData ? '1' : '0') + '\u0003' +
       selectedId + '\u0003' + localSig + '\u0003' +
+      (tts.browserPicked ? 'browser' : '') + '\u0003' +
       ai.map(v => v.voice_id + '\u0001' + v.voice_name).join('\u0002') + '\u0003' +
       browsers.map(v => v.voiceURI + '\u0001' + v.name).join('\u0002') + '\u0003' +
       remoteVoiceId + '\u0003' + (pre.local ? pre.local.key : '');
@@ -4657,8 +5460,10 @@
           const isRemote = v.voice_id === remoteVoiceId;
           const tag = isRemote ? ' · 远程有数据'
             : (hasVoiceData ? ' · 有朗读数据' : ' · AI');
+          const base = String(v.voice_name || v.voice_id || '');
+          const dupSuffix = aiNameCounts[base] > 1 ? ' · #' + String(v.voice_id || '').slice(-4) : '';
           return '<option value="' + esc('ai:' + v.voice_id) + '">' +
-            esc((v.voice_name || v.voice_id) + tag) +
+            esc(base + dupSuffix + tag) +
             '</option>';
         }).join('');
         html += '</optgroup>';
@@ -4678,7 +5483,9 @@
       tts.voiceOptSig = sig;
 
       /* 页面选中的 AI 音色优先；没有选中时用当前本地音色 / 远程音色 / 浏览器语音 */
-      let want = selectedId ? 'ai:' + selectedId : '';
+      let want = tts.browserPicked
+        ? preferredBrowserVoiceValue(sel)
+        : (selectedId ? 'ai:' + selectedId : '');
       if (!want || !optionValueExists(sel, want)) {
         if (pre.local && pre.local.voiceId) want = 'ai:' + pre.local.voiceId;
         else if (remoteVoiceId) want = 'ai:' + remoteVoiceId;
@@ -4758,7 +5565,8 @@
      ========================================================= */
   function markTocPregen() {
     const items = tocEl.querySelectorAll('.toc-item');
-    const job = svc.status && svc.status.job;
+    const st = statusForSelectedVoice();
+    const job = st && st.job;
     for (let k = 0; k < items.length; k++) {
       const el = items[k];
       const idx = Number(el.dataset.i);
@@ -4780,7 +5588,7 @@
   }
 
   function updatePregenUI(force) {
-    const st = svc.status;
+    const st = statusForSelectedVoice();
     const row = chapterRow(state.current);
     const sig = [
       st ? st.done_chapters : '-',
@@ -4843,7 +5651,7 @@
   }
 
   function genProgress() {
-    const st = svc.status;
+    const st = statusForSelectedVoice();
     if (!st) {
       const localN = pre.local ? pre.local.chapters.size : 0;
       if (localN) {
@@ -4876,14 +5684,10 @@
     };
   }
 
-  function row0Ready() {
-    const row = chapterRow(state.current);
-    return !!(row && row.ready) || !!localChapter(state.current);
-  }
-
   function updateGenUI() {
     if (!genPanel) return;
-    const st = svc.status;
+    const rawStatus = svc.status;
+    const st = statusForSelectedVoice();
     const localN = pre.local ? pre.local.chapters.size : 0;
     const svcEl = $('#genSvc');
     if (svcEl) {
@@ -4902,11 +5706,11 @@
     if (state.libraryId && state.libraryAudioDir) {
       dirEl.textContent = '书库：' + state.libraryAudioDir + (localN ? '（' + localN + ' 章本地数据）' : '');
       dirEl.title = '书库登记：' + state.libraryAudioDir +
-        (st && st.storage_dir ? '\n服务端存储：' + st.storage_dir : '');
-    } else if (st && st.storage_dir) {
-      const sibling = st.source && st.source.storage === 'sibling';
-      dirEl.textContent = '存储：' + st.storage_dir + (sibling ? '（小说同级目录）' : '');
-      dirEl.title = st.storage_dir;
+        (rawStatus && rawStatus.storage_dir ? '\n服务端存储：' + rawStatus.storage_dir : '');
+    } else if (rawStatus && rawStatus.storage_dir) {
+      const sibling = rawStatus.source && rawStatus.source.storage === 'sibling';
+      dirEl.textContent = '存储：' + rawStatus.storage_dir + (sibling ? '（小说同级目录）' : '');
+      dirEl.title = rawStatus.storage_dir;
     } else if (localN) {
       const dirName = (pre.local.dir && pre.local.dir.name) ||
         (pre.local.index && pre.local.index.name) || '';
@@ -4943,21 +5747,19 @@
         ? '已全部生成，可离线播放。'
         : '可点「生成本章」或「继续/全部剩余」。';
     } else {
-      line = '还没有预生成数据：播放时会先用浏览器语音，同时后台生成。';
+      line = '当前音色还没有预生成数据：播放时会先逐段实时合成；点「生成本章」可后台生成该音色语料（不覆盖其它音色）。';
     }
     $('#genLine').textContent = line;
 
     const warn = $('#genWarn');
     if (warn) {
       let text = '';
-      if (st && st.voice_id && svc.voiceId && st.voice_id !== svc.voiceId) {
-        if (localN && tts.dataVoiceIds.has(svc.voiceId)) {
-          text = '书库/本地朗读数据用的音色是「' + aiVoiceName(svc.voiceId) + '」，' +
-            '朗读服务记录的音色是「' + aiVoiceName(st.voice_id) + '」。以书库数据为准，不需要重新生成。';
-        } else {
-          text = '已生成数据用的是音色「' + aiVoiceName(st.voice_id) + '」，' +
-            '当前选择「' + aiVoiceName(svc.voiceId) + '」。换音色后需重新生成（勾选“覆盖已生成”）。';
-        }
+      if (svc.voiceId && rawStatus && rawStatus.voice_id &&
+          String(rawStatus.voice_id) !== String(svc.voiceId)) {
+        text = '服务端已有数据属于「' + aiVoiceName(rawStatus.voice_id) + '」；当前选择「' +
+          aiVoiceName(svc.voiceId) + '」' +
+          (localN ? '有本地语料、服务端尚未生成。' : '还没有服务端数据。') +
+          '不同音色在本地和服务器分别保存，生成本章不会覆盖已有音色。';
       } else if (st && st.chunk_sentences) {
         text = '分块：每 ' + st.chunk_sentences + ' 句一段（服务端 NOVEL_TTS_READER_CHUNK_SENTENCES 可调）。';
       } else if (localN && !st) {
@@ -4972,7 +5774,8 @@
     if (stopBtn) stopBtn.disabled = !hasJob;
     const thisBtn = $('#genThis');
     if (thisBtn) {
-      thisBtn.textContent = row0Ready() ? '重新生成本章' : '生成本章';
+      thisBtn.textContent = '生成本章';
+      thisBtn.title = '为当前选择的音色补齐本章缺失语料；不同音色 / 语速分别保存，不会覆盖已有的其它版本';
       thisBtn.disabled = gen.busy || !svc.online;
     }
     ['#genNext', '#genAll', '#genClear', '#genExport'].forEach(sel => {
@@ -5874,8 +6677,9 @@
     };
   }
 
-  async function tryLoadLibraryAudio(book) {
+  async function tryLoadLibraryAudio(book, opts) {
     if (!LIB || !state.libraryId) return false;
+    const quiet = !!(opts && opts.quiet);
     tts.libraryAudioChecked = true;
     const base = libraryApi('/books/' + encodeURIComponent(state.libraryId) + '/readaloud');
     let metas = [];
@@ -5954,13 +6758,181 @@
     updatePregenUI(true);
     syncChapterVoice(state.current);
     logGen('已从书库朗读目录载入 ' + corpora.length + ' 个音色：' + info);
-    if (mismatch) {
+    if (quiet) {
+      /* 自动下载 / 刷新语料时不要用“已载入”提示盖住“正在下载/合成…”提示 */
+    } else if (mismatch) {
       toast('书库朗读数据有 ' + mismatch + ' 章首句和当前小说不一致，请确认章节对得上', 5200);
     } else {
       toast('已载入书库朗读数据 · ' + (pre.local
         ? '当前音色「' + (pre.local.voiceName || pre.local.voiceId || '默认') + '」'
         : '当前选择的音色本地没有数据') + ' · 可直接播放', 3600);
     }
+    return true;
+  }
+
+  /* =========================================================
+     12b. 服务端语料下载：本地缺当前音色时，先下载已有的远程语料再朗读
+     ========================================================= */
+  function readerLibraryServiceId() {
+    if (!LIB) return '';
+    const services = Array.isArray(LIB.services) ? LIB.services : [];
+    const norm = value => {
+      try {
+        const u = new URL(String(value || ''));
+        return (u.protocol + '//' + u.host + u.pathname).replace(/\/+$/, '');
+      } catch (e) {
+        return String(value || '').replace(/\/+$/, '');
+      }
+    };
+    const want = norm(svc.base);
+    const hit = services.find(s => s && norm(s.url) === want);
+    if (hit && hit.id) return String(hit.id);
+    const def = services.find(s => s && s.is_default);
+    return def && def.id ? String(def.id) : '';
+  }
+
+  async function activeLibrarySyncJob() {
+    if (!LIB || !state.libraryId) return null;
+    try {
+      const res = await fetch(libraryApi('/sync/active'), { cache: 'no-store' });
+      if (!res.ok) return null;
+      const data = await res.json();
+      const job = data && data.job;
+      if (!job || job.kind !== 'voices') return null;
+      if (String(job.book_id || '') !== String(state.libraryId)) return null;
+      return job;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function libraryVoiceJobCoversDownload(job, voiceId, chapterIdx) {
+    if (!job || !Array.isArray(job.voices)) return false;
+    return job.voices.some(v => {
+      if (!v || String(v.voice_id || '') !== String(voiceId)) return false;
+      if (Array.isArray(v.synth_chapters) && v.synth_chapters.length) return false;
+      const tasks = Array.isArray(v.tasks) ? v.tasks : [];
+      return tasks.some(t => t && Number(t.index) === Number(chapterIdx));
+    });
+  }
+
+  async function startLibraryVoiceDownloadJob(voiceId, chapterIdx) {
+    const url = libraryApi('/books/' + encodeURIComponent(state.libraryId) +
+      '/readaloud/voices/sync');
+    let res;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          service_id: readerLibraryServiceId(),
+          mode: 'missing',
+          download_only: true,
+          confirm_synth: false,
+          speed: svc.speed,
+          voices: [{ voice_id: voiceId, chapters: [chapterIdx] }]
+        }),
+        cache: 'no-store'
+      });
+    } catch (err) {
+      return { error: '连接书库服务失败：' + (err && err.message ? err.message : err) };
+    }
+    let data = {};
+    try { data = await res.json(); } catch (e) {}
+    if (res.ok) {
+      const job = data.job || data;
+      if (job && job.id) return { job: job };
+      return { error: '书库服务没有返回同步任务' };
+    }
+    const message = data.error || data.message || (res.status + ' 请求失败');
+    if (res.status === 409) {
+      /* 已有同步任务：如果正好是同一本书同一音色同一章的下载任务，就跟随它 */
+      const active = await activeLibrarySyncJob();
+      if (active && libraryVoiceJobCoversDownload(active, voiceId, chapterIdx)) {
+        return { job: active };
+      }
+      return { error: message };
+    }
+    if (res.status === 400) return { noData: true, error: message };
+    return { error: message };
+  }
+
+  async function waitLibraryVoiceJob(jobId, my) {
+    const started = Date.now();
+    while (true) {
+      if (my !== tts.session) return null;
+      let res = null;
+      try {
+        res = await fetch(libraryApi('/books/' + encodeURIComponent(state.libraryId) +
+          '/readaloud/sync/status?job_id=' + encodeURIComponent(jobId)), { cache: 'no-store' });
+      } catch (e) {
+        res = null;
+      }
+      if (res && res.ok) {
+        let data = null;
+        try { data = await res.json(); } catch (e) {}
+        const job = data && (data.job || data);
+        const status = String((job && job.status) || '');
+        if (job && job.paused) return job;
+        if (status && status !== 'running' && status !== 'pending' && status !== 'queued') {
+          return job;
+        }
+      } else if (res && res.status === 404) {
+        return null;
+      }
+      if (Date.now() - started > 15 * 60 * 1000) return null;
+      await new Promise(resolve => setTimeout(resolve, 700));
+    }
+  }
+
+  async function reloadLibraryAudioForReader(preferredVoiceId) {
+    if (!LIB || !state.libraryId) return false;
+    let book = { name: state.bookName || '' };
+    try {
+      const res = await fetch(libraryApi('/books/' + encodeURIComponent(state.libraryId)),
+        { cache: 'no-store' });
+      if (res.ok) {
+        const data = await res.json();
+        book = (data && data.book) || data || book;
+      }
+    } catch (e) {}
+    try {
+      await tryLoadLibraryAudio(book, { quiet: true });
+      if (preferredVoiceId) {
+        /* 自动刷新本地语料时不要把用户选中的音色改掉 */
+        svc.voiceId = String(preferredVoiceId);
+        try { localStorage.setItem('novel.serviceVoice', svc.voiceId); } catch (e) {}
+        const picked = findLocalCorpus(svc.voiceId);
+        if (picked) {
+          if (!pre.local || pre.local.key !== picked.key) activateLocalCorpus(picked);
+        } else if (pre.local) {
+          setActiveLocalCorpus(null);
+        }
+      }
+      return true;
+    } catch (err) {
+      logGen('刷新本地朗读语料失败：' + (err && err.message ? err.message : err));
+      return false;
+    }
+  }
+
+  async function downloadVoiceChapterIfAvailable(voiceId, chapterIdx, my) {
+    if (!LIB || !state.libraryId || !voiceId) return false;
+    const started = await startLibraryVoiceDownloadJob(voiceId, chapterIdx);
+    if (!started.job) {
+      if (!started.noData && started.error) logGen('检查服务端语料失败：' + started.error);
+      return false;
+    }
+    if (my !== tts.session) return true;
+    showCorpusWaitPrompt(voiceId);
+    tts.awaitingCorpus = true;
+    const job = await waitLibraryVoiceJob(started.job.id, my);
+    if (my !== tts.session) return true;
+    tts.awaitingCorpus = false;
+    if (job && job.status === 'error') {
+      logGen('下载服务端语料失败：' + (job.message || '未知错误'));
+    }
+    await reloadLibraryAudioForReader(voiceId);
     return true;
   }
 
@@ -5972,6 +6944,10 @@
     if (!parsed.chapters.length) { alert('文件内容为空或无法解析。'); return; }
 
     stopSpeaking();
+    resetReadingSession();
+    tts.voicePinned = false;
+    tts.pinnedKind = '';
+    tts.browserPicked = false;
     resetLocalMirror();
     clearHoverTracking();
     closeBookmarkPanel();
@@ -5985,6 +6961,8 @@
     gen.job = null;
     gen.log = [];
     gen.lastMessage = '';
+    tts.prefetchPending.clear();
+    tts.prefetchQueued.clear();
     resetExportJob();
 
     state.chapters = parsed.chapters;
@@ -6845,6 +7823,7 @@
     $('#btnTts').classList.toggle('on', willOpen);
     if (!willOpen) {
       stopSpeaking();
+      resetReadingSession();
     } else {
       populateVoices();
       syncChapterVoice(state.current);
@@ -6857,6 +7836,7 @@
     ttsBar.hidden = true;
     $('#btnTts').classList.remove('on');
     stopSpeaking();
+    resetReadingSession();
   });
 
   $('#ttsPlay').addEventListener('click', () => {
@@ -6934,14 +7914,22 @@
       if (!id) return;
       const changed = String(svc.voiceId || '') !== String(id);
       tts.voicePinned = true;
+      tts.browserPicked = false;
       svc.voiceId = id;
       try { localStorage.setItem('novel.serviceVoice', id); } catch (err) {}
+      resetChapterVoiceCache();
+      gen.job = null;
+      refreshStatus().catch(() => {});
       const corpus = findLocalCorpus(id);
+      tts.pinnedKind = corpus ? 'local' : 'ai';
+      tts.readMode = corpus ? 'local' : 'ai';
+      tts.hintAllowed = true;
       const at = tts.idx;
       const wasPlaying = tts.playing;
       setActiveLocalCorpus(corpus || null);
       updatePregenUI(true);
       renderVoiceSelects();
+      renderVoiceOptions();
       updateVoiceSelectTitle();
       if (changed || corpus) {
         if (wasPlaying) {
@@ -6951,7 +7939,7 @@
         }
         toast(corpus
           ? '已切换到本地音色「' + (corpus.voiceName || id) + '」 · ' + corpus.chapters.size + ' 章'
-          : '本地没有音色「' + aiVoiceName(id) + '」的朗读数据，播放时会用实时合成 / 浏览器语音', 3800);
+          : '本地没有音色「' + aiVoiceName(id) + '」的朗读数据，播放时会先下载服务端语料，没有则实时合成', 3800);
       }
       return;
     }
@@ -6959,13 +7947,14 @@
     const v = tts.voices.find(x => x.voiceURI === value);
     if (v) {
       tts.voice = v;
+      tts.browserPicked = true;
+      tts.pinnedKind = 'browser';
+      tts.readMode = 'browser';
+      tts.hintAllowed = false;
       try { localStorage.setItem('novel.ttsVoice', value); } catch (err) {}
       updateVoiceSelectTitle();
-      if (tts.playing && !tts.paused && tts.mode === 'live') {
-        const my = ++tts.session;
-        hardCancel();
-        setTimeout(() => { if (my === tts.session && tts.playing && !tts.paused) speakCurrent(); }, 80);
-      }
+      renderVoiceOptions();
+      if (tts.playing) playFrom(Math.max(0, tts.idx));
     }
   });
 
@@ -6989,8 +7978,15 @@
     clearLiveAudio();
     svc.voiceId = e.target.value;
     try { localStorage.setItem('novel.serviceVoice', svc.voiceId); } catch (err) {}
+    resetChapterVoiceCache();
+    gen.job = null;
+    refreshStatus().catch(() => {});
     tts.voicePinned = true;
-    setActiveLocalCorpus(findLocalCorpus(svc.voiceId) || null);
+    tts.browserPicked = false;
+    const corpus = findLocalCorpus(svc.voiceId) || null;
+    tts.pinnedKind = corpus ? 'local' : 'ai';
+    if (tts.readMode) tts.readMode = corpus ? 'local' : 'ai';
+    setActiveLocalCorpus(corpus);
     updatePregenUI(true);
     renderVoiceOptions();
     updateGenUI();
@@ -7003,10 +7999,6 @@
   });
   $('#genAuto').addEventListener('change', e => {
     try { localStorage.setItem('novel.autoGen', e.target.checked ? '1' : '0'); } catch (err) {}
-  });
-  $('#genOverwrite').addEventListener('change', e => {
-    try { localStorage.setItem('novel.genOverwrite', e.target.checked ? '1' : '0'); } catch (err) {}
-    updateGenUI();
   });
   $('#genFormat').addEventListener('change', saveReaderFormat);
   $('#genCompact').addEventListener('click', startCompact);
@@ -7023,16 +8015,14 @@
   });
 
   $('#genThis').addEventListener('click', () => {
-    // 按钮文案已经显示“重新生成本章”时，必须强制覆盖；再依赖“覆盖已生成”
-    // 复选框会出现“点重新生成却跳过全部段”的假动作。
-    const overwrite = row0Ready() ? true : $('#genOverwrite').checked;
-    startGen([state.current], overwrite);
+    /* 只补齐当前音色缺失的块；其它音色 / 语速的数据保持不变 */
+    startGen([state.current]);
   });
   $('#genNext').addEventListener('click', () => {
-    startGen(chapterRange(state.current, 20), $('#genOverwrite').checked);
+    startGen(chapterRange(state.current, 20));
   });
   $('#genAll').addEventListener('click', () => {
-    startGen(chapterRange(state.current, state.chapters.length - state.current), $('#genOverwrite').checked);
+    startGen(chapterRange(state.current, state.chapters.length - state.current));
   });
   $('#genStop').addEventListener('click', stopGen);
   $('#genClear').addEventListener('click', clearGen);

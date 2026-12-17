@@ -58,9 +58,15 @@ class AudioReuseTests(unittest.TestCase):
         old_id = first["book"]["id"]
         identity, error = self.library.identity_for_book(self.library.get_book_raw(old_id))
         self.assertEqual(error, "")
-        old_dir = self._make_local_corpus("旧名字", identity)
+        # 未被当前记录引用的旧语料目录（例如手工拷贝/历史遗留）在删除记录后仍应能按 md5 找回
+        old_dir = self._make_local_corpus("孤儿", identity)
         self.library.delete_book(old_id)
         self.assertTrue(old_dir.is_dir())
+        # 删除记录现在会真实删除电子书文件，重传前需要重新准备文件
+        self.book_file.write_text(
+            "第一章 甲\n这是第一段。这是第二段。\n第二章 乙\n城门缓缓关上。\n",
+            encoding="utf-8",
+        )
 
         second = self.library.add_book({
             "name": "新名字",

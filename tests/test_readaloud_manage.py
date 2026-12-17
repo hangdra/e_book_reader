@@ -64,6 +64,8 @@ class ReadaloudManageTests(unittest.TestCase):
                 "title": f"第{chapter}章",
                 "chunks": [{
                     "index": 0,
+                    "first": 0,
+                    "count": 1,
                     "file": f"{stem}.wav",
                     "manifest": f"{stem}.json",
                     "bytes": 100 + chapter,
@@ -95,6 +97,186 @@ class ReadaloudManageTests(unittest.TestCase):
         self.assertEqual(cells["legacy"]["chunks"], 1)
         self.assertEqual(cells["legacy"]["voice_name"], "音色一")
         self.assertEqual(cells["voices/v2"]["bytes"], 101)
+
+    def test_browse_candidates_prefer_content_md5_match(self) -> None:
+        svc = self.library.add_service({
+            "name": "假朗读服务", "url": "http://tts.invalid", "is_default": True,
+        })["service"]
+        identity, _ = self.library.identity_for_book(
+            self.library.get_book_raw(self.book_id)
+        )
+        # 另一本同名但内容不同的书：不能因为名字对上就优先拿它
+        other_file = self.tmp / "测试书-旧版.txt"
+        other_file.write_text(
+            "第一章 甲\n这是旧版本的内容。\n", encoding="utf-8"
+        )
+        other_id = self.library.add_book({
+            "name": "测试书",
+            "book_path": str(other_file),
+            "audio_dir": "readaloud/测试书-旧版.readaloud",
+        })["book"]["id"]
+        remote_md5 = str(identity.get("book_md5") or "")
+
+        def fake_get_json(base, path, timeout=None):
+            if path == "/api/v1/reader/books":
+                return {
+                    "books": [{
+                        "book_id": "remote-book",
+                        "name": "测试书",
+                        "md5": remote_md5,
+                        "file_md5": identity.get("file_md5") or "",
+                        "text_md5": identity.get("text_md5") or "",
+                        "total": 2,
+                        "storage_dir": "/remote",
+                    }]
+                }
+            raise AssertionError("unexpected path: " + path)
+
+        self.library._tts_get_json = fake_get_json
+        data = self.library.browse_service(svc["id"])
+        row = data["books"][0]
+        self.assertEqual(row["md5"], remote_md5)
+        self.assertEqual(row["file_md5"], identity.get("file_md5"))
+        self.assertEqual(row["text_md5"], identity.get("text_md5"))
+        candidates = row["local_candidates"]
+        self.assertEqual(candidates[0]["id"], self.book_id)
+        self.assertTrue(candidates[0]["content_match"])
+        self.assertTrue(any(c["id"] == other_id and not c["content_match"]
+                            for c in candidates))
+
+    def test_full_cover_requires_every_chapter_sentence(self) -> None:
+        public = self.library.get_book_public(self.book_id)
+        self.assertTrue(public["audio_full_cover"])
+        self.assertEqual((public["audio_full_cover_voice"] or {}).get("key"), "legacy")
+
+        # 删掉覆盖全书的音色里的第 0 章后，另一个音色只有第 1 章，整本书不再完整
+        self.library.delete_readaloud_data(self.book_id, {
+            "chapters": [0],
+            "voices": [{"key": "legacy"}],
+        })
+        public = self.library.get_book_public(self.book_id)
+        self.assertFalse(public["audio_full_cover"])
+        self.assertIsNone(public["audio_full_cover_voice"])
+
+    def test_full_cover_uses_union_of_local_voices(self) -> None:
+        # 音色一保留第 0 章，音色二只有第 1 章：并集覆盖全书，但单看任一音色都不完整
+        self.library.delete_readaloud_data(self.book_id, {
+            "chapters": [1],
+            "voices": [{"key": "legacy"}],
+        })
+        public = self.library.get_book_public(self.book_id)
+        self.assertTrue(public["audio_full_cover"])
+        self.assertIsNone(public["audio_full_cover_voice"])
+
+    def test_full_cover_ignores_chunks_whose_audio_is_missing(self) -> None:
+        (self.audio / "c0001-000.wav").unlink()
+        (self.audio / "voices" / "v2" / "c0001-000.wav").unlink()
+        public = self.library.get_book_public(self.book_id)
+        self.assertFalse(public["audio_full_cover"])
+
+    def test_remote_extra_detects_only_missing_local_voice_chapters(self) -> None:
+        coverage = {
+            "voices": {
+                "legacy": {
+                    "chapters": {
+                        0: {"complete": True},
+                        1: {"complete": True},
+                    }
+                }
+            }
+        }
+        data = {
+            "remote": {"available": True, "book_id": "remote-book"},
+            "chapters": [
+                {
+                    "index": 0,
+                    "local": [{"key": "legacy", "voice_id": "v1", "chunks": 1}],
+                    "voices": [{"voice_id": "v1", "chunks_done": 1}],
+                },
+                {
+                    "index": 1,
+                    "local": [{"key": "legacy", "voice_id": "v1", "chunks": 1}],
+                    "voices": [
+                        {"voice_id": "v1", "chunks_done": 1},
+                        {"voice_id": "v2", "chunks_done": 1},
+                    ],
+                },
+            ],
+        }
+        extra = self.library._remote_extra_from_corpora(data, coverage)
+        self.assertEqual(extra["chapters"], [1])
+        self.assertEqual(extra["voices"], ["v2"])
+        self.assertEqual(extra["cells"], 1)
+        self.assertEqual(extra["chunks"], 1)
+
+        data["chapters"][1]["voices"] = [{"voice_id": "v1", "chunks_done": 1}]
+        self.assertIsNone(self.library._remote_extra_from_corpora(data, coverage))
+
+    def test_remote_scan_exposes_downloadable_flag_in_book_public(self) -> None:
+        (self.data_dir / "services.json").write_text(
+            json.dumps({
+                "version": 1,
+                "services": [{
+                    "id": "svc_fake",
+                    "name": "假服务",
+                    "url": "http://tts.invalid",
+                    "is_default": True,
+                }],
+            }),
+            encoding="utf-8",
+        )
+        fake = {
+            "remote": {"available": True, "book_id": "remote-book", "name": "测试书"},
+            "chapters": [
+                {
+                    "index": 0,
+                    "local": [{"key": "legacy", "voice_id": "v1", "chunks": 1}],
+                    "voices": [{"voice_id": "v1", "chunks_done": 1}],
+                },
+                {
+                    "index": 1,
+                    "local": [{"key": "legacy", "voice_id": "v1", "chunks": 1}],
+                    "voices": [
+                        {"voice_id": "v1", "chunks_done": 1},
+                        {"voice_id": "v2", "chunks_done": 1},
+                    ],
+                },
+            ],
+        }
+        self.library.readaloud_corpora = lambda *args, **kwargs: fake
+        self.library._scan_remote_availability()
+
+        snapshot = self.library.remote_status_snapshot()
+        self.assertEqual(
+            snapshot["books"][self.book_id]["services"][0]["voices"], ["v2"]
+        )
+        public = self.library.get_book_public(self.book_id)
+        self.assertTrue(public["audio_remote_downloadable"])
+        self.assertEqual(public["audio_remote_services"][0]["name"], "假服务")
+        state = self.library.state()
+        book = next(row for row in state["books"] if row["id"] == self.book_id)
+        self.assertTrue(book["audio_remote_downloadable"])
+
+    def test_delete_book_removes_files_and_related_data(self) -> None:
+        self.library.set_progress({
+            "book_id": self.book_id, "chapter": 1, "frac": 0.5,
+        })
+        self.library.merge_bookmarks({
+            "book_id": self.book_id,
+            "bookmarks": [{"id": "bm1", "chapter": 0, "text": "x"}],
+        })
+
+        result = self.library.delete_book(self.book_id)
+        self.assertTrue(result["ok"])
+        self.assertFalse(self.book_file.exists())
+        self.assertFalse(self.audio.exists())
+        self.assertNotIn(self.book_id, self.library.state()["progress"])
+        self.assertNotIn(
+            f"lib:{self.book_id}",
+            self.library.list_bookmarks()["items"],
+        )
+        with self.assertRaises(server.ApiError):
+            self.library.get_book_raw(self.book_id)
 
     def test_delete_selected_voice_and_chapter_only(self) -> None:
         result = self.library.delete_readaloud_data(self.book_id, {

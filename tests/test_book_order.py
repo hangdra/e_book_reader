@@ -78,10 +78,9 @@ class BookOrderTests(unittest.TestCase):
     def test_manage_page_has_drag_handle_and_order_call(self) -> None:
         html = self.library.manage_html().decode("utf-8")
         for text in (
-            'draggable="true"',
             "data-drag-handle",
+            "onBookPointerDown",
             "/api/library/books/order",
-            "onBookDragStart",
             "saveBookOrder",
         ):
             self.assertIn(text, html)

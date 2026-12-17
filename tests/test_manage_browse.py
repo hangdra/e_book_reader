@@ -1,0 +1,82 @@
+# -*- coding: utf-8 -*-
+"""书库管理页“查看朗读服务”切换服务端书籍时要重新匹配本地书。"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class ManageBrowseTests(unittest.TestCase):
+    def test_no_local_book_selector(self) -> None:
+        html = (ROOT / "web" / "manage.html").read_text(encoding="utf-8")
+        self.assertNotIn('id="browseLocalBook"', html)
+        self.assertNotIn("下载到本地 <select", html)
+        self.assertIn("本地书库有内容 md5 匹配的书时可以直接下载", html)
+
+    def test_switching_remote_book_repicks_local_book(self) -> None:
+        node = shutil.which("node") or shutil.which("node.exe")
+        if not node:
+            self.skipTest("没有 Node")
+        source = r"""
+'use strict';
+const fs = require('fs');
+const html = fs.readFileSync(process.argv[2], 'utf8');
+const start = html.indexOf('async function selectBrowseBook(bookId) {');
+const end = html.indexOf('async function loadBrowseDetail(', start);
+if (start < 0 || end < 0) throw new Error('missing selectBrowseBook');
+const src = html.slice(start, end);
+function assert(cond, msg) { if (!cond) throw new Error(msg); }
+const S = {
+  browse: {
+    books: [
+      { book_id: 'r1', local_candidates: [
+        { id: 'l1_other', identity_cached: true },
+        { id: 'l1', identity_cached: true, content_match: true }
+      ] },
+      { book_id: 'r2', local_candidates: [{ id: 'l2', identity_cached: true }] }
+    ],
+    localBooks: [{ id: 'l1' }, { id: 'l2' }],
+    localBookId: '',
+    bookId: ''
+  }
+};
+let detailCalls = [];
+function renderBrowseBooks() {}
+function renderBrowseLocalOptions() {}
+async function loadBrowseDetail() { detailCalls.push(S.browse.localBookId); }
+const api = new Function(
+  'S', 'renderBrowseBooks', 'renderBrowseLocalOptions', 'loadBrowseDetail', src +
+  ';return { selectBrowseBook };'
+)(S, renderBrowseBooks, renderBrowseLocalOptions, loadBrowseDetail);
+
+(async () => {
+  await api.selectBrowseBook('r1');
+  assert(S.browse.localBookId === 'l1', '优先按内容 md5 自动匹配本地 l1');
+  await api.selectBrowseBook('r2');
+  assert(S.browse.localBookId === 'l2', '切换服务端书籍后应重新匹配本地 l2，不能沿用 l1');
+  assert(detailCalls.join(',') === 'l1,l2', '每次切换都用对应的本地书重新对齐章节 md5');
+  process.stdout.write('ok');
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        with tempfile.TemporaryDirectory(prefix="ebook-manage-browse-") as tmp:
+            script = Path(tmp) / "check.js"
+            script.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                [node, str(script), str(ROOT / "web" / "manage.html")],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr[:2000])
+            self.assertEqual(result.stdout, "ok")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -11,6 +11,8 @@
     --ink:#2f2a22; --muted:#8b8171; --line:#e0d7c6;
     --accent:#9a6b2f; --accent-deep:#7f5623; --accent-soft:#f1e5cf;
     --ok:#3f7a52; --ok-soft:#e6f2e8; --danger:#b0523f; --danger-soft:#f8e8e4;
+    --warn:#a9731c; --warn-soft:#fbf0d2;
+    --stat:#2f6e63; --stat-soft:#e2efe9;
     --shadow:0 10px 32px rgba(72,52,24,.09);
     --radius:16px;
     --sans:"PingFang SC","Hiragino Sans GB","Microsoft YaHei",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
@@ -22,6 +24,8 @@
       --ink:#dedad1; --muted:#8f8a80; --line:#32353a;
       --accent:#c99a5b; --accent-deep:#dcb078; --accent-soft:#3a2f20;
       --ok:#7fbd93; --ok-soft:#1f3126; --danger:#e08b78; --danger-soft:#3a241f;
+      --warn:#e5b85c; --warn-soft:#3a2f1a;
+      --stat:#8fcdbb; --stat-soft:#1e2e2a;
       --shadow:0 12px 36px rgba(0,0,0,.35);
     }
   }
@@ -153,11 +157,19 @@
   .drag-handle{
     flex:0 0 auto; align-self:center; padding:2px 4px; margin-left:-6px;
     color:var(--muted); font-size:15px; line-height:1; cursor:grab;
-    border-radius:6px; user-select:none;
+    border-radius:6px; user-select:none; -webkit-user-select:none;
+    touch-action:none;
   }
   .drag-handle:hover{ color:var(--accent-deep); background:var(--accent-soft); }
   .drag-handle:active{ cursor:grabbing; }
   .book-card.dragging{ opacity:.45; border-style:dashed; pointer-events:none; }
+  .book-card.drag-ghost{
+    position:fixed; z-index:1000; margin:0; pointer-events:none;
+    opacity:.95; box-shadow:0 20px 44px rgba(60,45,20,.28);
+    transition:none; will-change:left, top;
+    border-color:color-mix(in srgb,var(--accent) 55%,var(--line));
+  }
+  body.book-sorting{ cursor:grabbing; -webkit-user-select:none; user-select:none; }
   .book-head{ display:flex; align-items:flex-start; gap:11px; }
   .cover{
     width:42px; height:52px; flex:0 0 42px; border-radius:5px 9px 9px 5px;
@@ -167,6 +179,18 @@
   }
   .title-wrap{ flex:1 1 auto; min-width:0; }
   .title-wrap h3{ margin:0; font-size:15.5px; font-weight:650; line-height:1.35; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .title-wrap .book-chars{
+    display:flex; width:fit-content; align-items:baseline; gap:3px; margin-top:3px;
+    font-family:"Songti SC","STSong","Noto Serif SC","Source Han Serif SC",Georgia,serif;
+    font-size:11px; font-weight:500; line-height:1.5; letter-spacing:.2px;
+    font-variant-numeric:tabular-nums; color:var(--muted); background:none; border:none;
+  }
+  .title-wrap .book-chars .chars-label,
+  .title-wrap .book-chars .chars-unit{ font-size:11px; font-weight:500; }
+  .title-wrap .book-chars .chars-num{
+    font-family:Georgia,"Times New Roman","Songti SC",serif;
+    font-size:12.5px; font-weight:700; letter-spacing:.1px; color:var(--stat);
+  }
   .title-wrap .sub{ margin-top:2px; font-size:11.5px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .badge{
     flex:0 0 auto; padding:2px 8px; border-radius:20px; font-size:10.5px; letter-spacing:.3px;
@@ -183,6 +207,23 @@
     background:color-mix(in srgb,var(--accent-soft) 45%,var(--card-soft));
   }
   .path-block.clickable:focus-visible{ outline:2px solid var(--accent); outline-offset:2px; }
+  .path-block.audio-block.full-cover{
+    background:var(--ok-soft);
+    border-color:color-mix(in srgb,var(--ok) 42%,var(--line));
+  }
+  .path-block.audio-block.full-cover .path-label{ color:var(--ok); font-weight:600; }
+  .path-block.audio-block.remote-available:not(.full-cover){
+    background:var(--warn-soft);
+    border-color:color-mix(in srgb,var(--warn) 42%,var(--line));
+  }
+  .path-block.audio-block.remote-available:not(.full-cover) .path-label{ color:var(--warn); font-weight:600; }
+  .audio-status{
+    display:flex; flex-direction:column; gap:2px;
+    margin:5px 0 0; font-size:11px; line-height:1.45;
+  }
+  .audio-status-line{ display:block; }
+  .audio-status-line.ok{ color:var(--ok); font-weight:600; }
+  .audio-status-line.warn{ color:var(--warn); font-weight:600; }
   .path-line{ display:flex; gap:8px; align-items:baseline; min-width:0; }
   .path-label{ flex:0 0 52px; font-size:10.5px; color:var(--muted); letter-spacing:.8px; }
   .path-line code{ flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--ink); }
@@ -1053,7 +1094,6 @@
       <section class="browse-col browse-main">
         <div class="voices-id" id="browseBookInfo"></div>
         <div class="browse-controls">
-          <label>下载到本地 <select id="browseLocalBook"></select></label>
           <span class="spacer"></span>
           <span id="browseMatchHint"></span>
         </div>
@@ -1245,7 +1285,12 @@
     voices: null,
     compact: null,
     jobs: {},
-    loading: false
+    loading: false,
+    remote: null,
+    remoteTimer: null,
+    remoteLoading: false,
+    remoteForce: false,
+    bookRenderPending: false
   };
 
   let dragBook = null;
@@ -1442,6 +1487,34 @@
     } catch (e) {}
   }
 
+  async function loadRemoteStatus(force) {
+    if (S.remoteLoading) {
+      if (force) S.remoteForce = true;
+      return;
+    }
+    S.remoteLoading = true;
+    if (S.remoteTimer) {
+      clearTimeout(S.remoteTimer);
+      S.remoteTimer = null;
+    }
+    try {
+      const data = await api('/api/library/remote-availability' + (force ? '?refresh=1' : ''));
+      S.remote = data || { scanning: false, books: {} };
+      if (S.data) renderBooks();
+      if (S.remote.scanning) {
+        S.remoteTimer = setTimeout(() => loadRemoteStatus(false), 1500);
+      }
+    } catch (e) {
+      // 远端扫描失败不影响本地书架展示
+    } finally {
+      S.remoteLoading = false;
+      if (S.remoteForce) {
+        S.remoteForce = false;
+        loadRemoteStatus(true);
+      }
+    }
+  }
+
   function renderAll() {
     if (!S.data) return;
     $('#dataDir').textContent = S.data.data_dir || '—';
@@ -1456,6 +1529,7 @@
     renderBooks();
     renderServices();
     renderPauseSettings();
+    loadRemoteStatus(false);
   }
 
   /* ---------------- 书架 ---------------- */
@@ -1473,6 +1547,12 @@
 
   function renderBooks() {
     if (!S.data) return;
+    if (dragBook) {
+      // 拖动排序期间不要重建书架 DOM，否则正在拖动的卡片会失效
+      S.bookRenderPending = true;
+      return;
+    }
+    S.bookRenderPending = false;
     const books = S.data.books.filter(bookMatches);
     const box = $('#books');
     box.innerHTML = books.map(bookCard).join('');
@@ -1531,60 +1611,190 @@
     }
   }
 
-  function onBookDragStart(ev) {
+  const BOOK_DRAG_START_DISTANCE = 5;
+
+  function bookCardAtPoint(x, y) {
+    const hit = document.elementFromPoint(x, y);
+    if (!hit || !hit.closest) return null;
+    const card = hit.closest('.book-card');
+    if (!card || card === dragBook.el) return null;
+    if (card.classList.contains('drag-ghost')) return null;
+    if (!card.closest('#books')) return null;
+    return card;
+  }
+
+  function beginBookDragVisual() {
+    const state = dragBook;
+    if (!state || state.started) return;
+    state.started = true;
+    state.el.classList.add('dragging');
+    document.body.classList.add('book-sorting');
+    const ghost = state.el.cloneNode(true);
+    ghost.classList.remove('dragging');
+    ghost.classList.add('drag-ghost');
+    ghost.removeAttribute('data-id');
+    ghost.setAttribute('aria-hidden', 'true');
+    ghost.style.width = state.width + 'px';
+    ghost.style.height = state.height + 'px';
+    ghost.style.left = (state.startX - state.offsetX) + 'px';
+    ghost.style.top = (state.startY - state.offsetY) + 'px';
+    document.body.appendChild(ghost);
+    state.ghost = ghost;
+  }
+
+  function reorderBookDuringDrag(x, y, ghostLeft) {
+    const state = dragBook;
+    if (!state || !state.started) return;
+    const horizontal = Math.abs(x - state.startX) >= Math.abs(y - state.startY);
+    const movingLeft = x < state.startX;
+    const ghostMidY = y - state.offsetY + state.height / 2;
+    let target = bookCardAtPoint(x, y);
+    if (!target) {
+      // 指针落在卡片间隙时，先用被拖动卡片左边缘、再用中心各找一次目标；
+      // 向左拖时左边缘会先进入目标区域，用左边缘才能跟上“最左侧越过目标最右侧”的时机。
+      target = bookCardAtPoint(ghostLeft + 1, ghostMidY) ||
+        bookCardAtPoint(ghostLeft + state.width / 2, ghostMidY);
+    }
+    if (!target) return;
+    const rect = target.getBoundingClientRect();
+    // 向右拖：被拖动卡片最左侧超过目标卡片左边缘时换到它后面；
+    // 向左拖：被拖动卡片最左侧越过目标卡片右边缘时就要提前换到它前面；
+    // 纵向拖动仍按指针是否越过目标卡片中线判断。
+    let before;
+    if (horizontal) before = movingLeft ? ghostLeft < rect.right : ghostLeft < rect.left;
+    else before = y < rect.top + rect.height / 2;
+    const parent = target.parentNode;
+    if (!parent) return;
+    if (before) {
+      if (state.el.nextElementSibling === target) return;
+      parent.insertBefore(state.el, target);
+    } else {
+      if (state.el.previousElementSibling === target) return;
+      parent.insertBefore(state.el, target.nextSibling);
+    }
+    state.moved = true;
+  }
+
+  function teardownBookDrag(state) {
+    if (dragBook === state) dragBook = null;
+    window.removeEventListener('pointermove', onBookPointerMove);
+    window.removeEventListener('pointerup', onBookPointerUp);
+    window.removeEventListener('pointercancel', onBookPointerCancel);
+    window.removeEventListener('keydown', onBookDragKeyDown);
+    window.removeEventListener('blur', cancelBookDrag);
+    window.removeEventListener('contextmenu', onBookDragContextMenu);
+    if (state.ghost && state.ghost.parentNode) {
+      state.ghost.parentNode.removeChild(state.ghost);
+    }
+    if (state.el) state.el.classList.remove('dragging');
+    document.body.classList.remove('book-sorting');
+  }
+
+  function cancelBookDrag() {
+    const state = dragBook;
+    if (!state) return;
+    teardownBookDrag(state);
+    if (state.started) renderBooks();
+  }
+
+  function onBookPointerDown(ev) {
+    if (dragBook) return;
+    if (ev.button != null && ev.button !== 0) return;
+    if (ev.isPrimary === false) return;
     const handle = ev.target && ev.target.closest
       ? ev.target.closest('[data-drag-handle]')
       : null;
     if (!handle) return;
     const card = handle.closest('.book-card');
     if (!card || !card.dataset.id) return;
+    const rect = card.getBoundingClientRect();
     dragBook = {
       id: card.dataset.id,
       el: card,
-      dropped: false
+      pointerId: ev.pointerId,
+      startX: ev.clientX,
+      startY: ev.clientY,
+      offsetX: ev.clientX - rect.left,
+      offsetY: ev.clientY - rect.top,
+      width: rect.width,
+      height: rect.height,
+      started: false,
+      moved: false,
+      ghost: null,
+      initialOrder: visibleBookIds()
     };
-    card.classList.add('dragging');
-    if (ev.dataTransfer) {
-      ev.dataTransfer.effectAllowed = 'move';
-      try { ev.dataTransfer.setData('text/plain', card.dataset.id); } catch (e) {}
-      try { ev.dataTransfer.setDragImage(card, 24, 24); } catch (e) {}
-    }
-  }
-
-  function onBookDragOver(ev) {
-    if (!dragBook) return;
-    const box = $('#books');
-    if (!box || !box.contains(ev.target)) return;
     ev.preventDefault();
-    if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
-    const target = ev.target.closest ? ev.target.closest('.book-card') : null;
-    if (!target || target === dragBook.el) return;
-    const rect = target.getBoundingClientRect();
-    const before = (ev.clientY < rect.top + rect.height / 2) ||
-      (ev.clientY >= rect.top && ev.clientY <= rect.bottom &&
-        ev.clientX < rect.left + rect.width / 2);
-    if (before) target.parentNode.insertBefore(dragBook.el, target);
-    else target.parentNode.insertBefore(dragBook.el, target.nextSibling);
+    window.addEventListener('pointermove', onBookPointerMove);
+    window.addEventListener('pointerup', onBookPointerUp);
+    window.addEventListener('pointercancel', onBookPointerCancel);
+    window.addEventListener('keydown', onBookDragKeyDown);
+    window.addEventListener('blur', cancelBookDrag);
+    window.addEventListener('contextmenu', onBookDragContextMenu);
   }
 
-  function onBookDrop(ev) {
-    if (!dragBook) return;
-    const box = $('#books');
-    if (!box || !box.contains(ev.target)) return;
-    ev.preventDefault();
-    dragBook.dropped = true;
-    saveBookOrder(visibleBookIds());
-  }
-
-  function onBookDragEnd() {
-    if (!dragBook) return;
+  function onBookPointerMove(ev) {
     const state = dragBook;
-    dragBook = null;
-    state.el.classList.remove('dragging');
-    if (!state.dropped) {
-      // 拖到无效位置时恢复原来的顺序
+    if (!state || (ev.pointerId != null && ev.pointerId !== state.pointerId)) return;
+    if (!state.started) {
+      const dx = ev.clientX - state.startX;
+      const dy = ev.clientY - state.startY;
+      if (dx * dx + dy * dy < BOOK_DRAG_START_DISTANCE * BOOK_DRAG_START_DISTANCE) return;
+      beginBookDragVisual();
+    }
+    ev.preventDefault();
+    const left = ev.clientX - state.offsetX;
+    const top = ev.clientY - state.offsetY;
+    if (state.ghost) {
+      state.ghost.style.left = left + 'px';
+      state.ghost.style.top = top + 'px';
+    }
+    reorderBookDuringDrag(ev.clientX, ev.clientY, left);
+  }
+
+  function onBookPointerUp(ev) {
+    const state = dragBook;
+    if (!state || (ev.pointerId != null && ev.pointerId !== state.pointerId)) return;
+    if (!state.started) {
+      teardownBookDrag(state);
+      if (S.bookRenderPending) renderBooks();
+      return;
+    }
+    ev.preventDefault();
+    const box = $('#books');
+    let inside = false;
+    if (box) {
+      const rect = box.getBoundingClientRect();
+      inside = ev.clientX >= rect.left && ev.clientX <= rect.right &&
+        ev.clientY >= rect.top && ev.clientY <= rect.bottom;
+    }
+    const visible = visibleBookIds();
+    const orderChanged = visible.join('\n') !== state.initialOrder.join('\n');
+    teardownBookDrag(state);
+    if (!inside) {
+      // 拖到书架外松开：恢复原来的顺序
+      renderBooks();
+      return;
+    }
+    if (orderChanged && state.moved) {
+      saveBookOrder(visible);
+    } else if (S.bookRenderPending) {
       renderBooks();
     }
+  }
+
+  function onBookPointerCancel(ev) {
+    if (ev && ev.pointerId != null && dragBook && ev.pointerId !== dragBook.pointerId) return;
+    cancelBookDrag();
+  }
+
+  function onBookDragKeyDown(ev) {
+    if (ev.key !== 'Escape' || !dragBook || !dragBook.started) return;
+    ev.preventDefault();
+    cancelBookDrag();
+  }
+
+  function onBookDragContextMenu(ev) {
+    if (dragBook && dragBook.started) ev.preventDefault();
   }
 
   /* ---------------- 后台任务进度（画在书籍卡片上） ---------------- */
@@ -1704,6 +1914,7 @@
       }
       stopJobWatch(bookId, true);
       await load(true);
+      loadRemoteStatus(true);
       // 完成/失败后在卡片上保留几秒，方便看到结果
       renderCardJob(bookId, job);
       setTimeout(() => renderCardJob(bookId, null), 6000);
@@ -1727,6 +1938,36 @@
     const missing = !b.book_exists;
     const first = String(b.name || '书').trim().charAt(0) || '书';
     const progress = b.progress;
+    const remoteStatus = (S.remote && S.remote.books && S.remote.books[b.id]) || null;
+    const remoteDownloadable = !!(remoteStatus && remoteStatus.downloadable);
+    const fullCover = !!b.audio_full_cover;
+    const audioBlockClass = 'path-block clickable audio-block' +
+      (fullCover ? ' full-cover' : remoteDownloadable ? ' remote-available' : '');
+    const remoteServiceNames = ((remoteStatus && remoteStatus.services) || [])
+      .map(s => s && (s.name || s.id || ''))
+      .filter(Boolean);
+    const remoteTitle = remoteServiceNames.length
+      ? '远端朗读服务有本地缺少的语料：' + remoteServiceNames.join('、')
+      : '';
+    const audioStatusLines = [];
+    if (fullCover) {
+      const coverVoice = b.audio_full_cover_voice || {};
+      audioStatusLines.push(
+        '<span class="audio-status-line ok"' +
+        (coverVoice.voice_name ? ' title="音色：' + esc(coverVoice.voice_name) + '"' : '') +
+        '>✓ 全书朗读数据准备完成</span>'
+      );
+    }
+    if (remoteDownloadable) {
+      audioStatusLines.push(
+        '<span class="audio-status-line warn"' +
+        (remoteTitle ? ' title="' + esc(remoteTitle) + '"' : '') +
+        '>⬇ 远端服务有可下载数据</span>'
+      );
+    }
+    const audioStatus = audioStatusLines.length
+      ? '<div class="audio-status">' + audioStatusLines.join('') + '</div>'
+      : '';
     const progressText = progress
       ? '读到第 ' + (Number(progress.chapter) + 1) + ' 章' + (progress.frac ? ' · 本章 ' + Math.round(progress.frac * 100) + '%' : '')
       : '';
@@ -1745,14 +1986,23 @@
     const bookSub = b.book_exists
       ? (b.book_size != null ? fmtBytes(b.book_size) : '') + (b.book_modified ? ' · ' + fmtDate(b.book_modified) : '')
       : '文件不存在';
-    const note = b.note ? String(b.note) : '未填写备注';
+    const bookChars = Number(b.identity && b.identity.chars) || 0;
+    const bookCharsHtml = bookChars > 0
+      ? '<div class="book-chars"><span class="chars-label">全书</span>' +
+        '<span class="chars-num">' + esc(bookChars.toLocaleString('zh-CN')) + '</span>' +
+        '<span class="chars-unit">字</span></div>'
+      : '';
+    const note = b.note ? String(b.note) : '';
+    const noteHtml = note
+      ? '<div class="sub" title="' + esc(note) + '">' + esc(note) + '</div>'
+      : '';
     return '' +
       '<article class="book-card' + (missing ? ' missing' : '') + '" data-id="' + esc(b.id) + '">' +
         '<div class="book-head">' +
-          '<span class="drag-handle" draggable="true" data-drag-handle title="拖动调整书籍顺序" aria-label="拖动排序">⠿</span>' +
+          '<span class="drag-handle" data-drag-handle title="拖动调整书籍顺序" aria-label="拖动排序">⠿</span>' +
           '<div class="cover">' + esc(first) + '</div>' +
           '<div class="title-wrap"><h3 title="' + esc(b.name) + '">' + esc(b.name) + '</h3>' +
-            '<div class="sub" title="' + esc(note) + '">' + esc(note) + '</div></div>' +
+            bookCharsHtml + noteHtml + '</div>' +
           badge +
         '</div>' +
         '<div class="path-block">' +
@@ -1764,9 +2014,10 @@
             '<button type="button" data-act="copy-book" ' + (b.book_path ? '' : 'disabled') + '>复制</button>' +
           '</div>' +
         '</div>' +
-        '<div class="path-block clickable" data-act="view-audio" role="button" tabindex="0" title="点击查看这本书的朗读数据">' +
+        '<div class="' + audioBlockClass + '" data-act="view-audio" role="button" tabindex="0" title="点击查看这本书的朗读数据">' +
           '<div class="path-line"><span class="path-label">朗读数据</span><code title="' + esc(b.audio_dir_abs || b.audio_dir) + '">' +
             esc(b.audio_dir_abs || b.audio_dir || '—') + '</code></div>' +
+          audioStatus +
           '<div class="path-meta"><span class="dot ' + (b.audio_exists ? 'ok' : '') + '"></span>' + esc(audioSub) +
             '<span class="spacer"></span>' +
             '<button type="button" data-act="view-audio" title="查看这本书各章节/各音色的朗读数据，可下载或删除">查看</button>' +
@@ -1806,7 +2057,7 @@
             ? '<span class="badge ok" title="电子书和朗读数据都已经在 data/ 下">已在项目内</span>'
             : '<button class="btn small" data-act="consolidate" title="把电子书和朗读数据移动到 data/ 下，路径会自动更新">移动到项目</button>') +
           '<span class="spacer"></span>' +
-          '<button class="btn small danger" data-act="delete">删除记录</button>' +
+          '<button class="btn small danger" data-act="delete" title="删除书籍记录，同时删除电子书文件和朗读数据">删除记录</button>' +
         '</div>' +
       '</article>';
   }
@@ -1858,10 +2109,18 @@
         toast(msg, warnings.length > 0);
         await load(true);
       } else if (act === 'delete') {
-        if (!confirm('从书库删除《' + book.name + '》这条记录？\n\n只会删除记录，不会删除电子书或朗读数据文件。')) return;
-        await api('/api/library/books/' + encodeURIComponent(id), { method: 'DELETE' });
-        toast('已删除记录（文件保留）');
+        if (!confirm('永久删除《' + book.name + '》？\n\n' +
+            '会同时删除这条记录、电子书文件和本地朗读数据目录（所有音色与章节），' +
+            '以及对应的阅读进度和书签。\n\n删除后无法恢复。')) return;
+        const r = await api('/api/library/books/' + encodeURIComponent(id), { method: 'DELETE' });
+        const warnings = (r && r.warnings) || [];
+        toast(
+          warnings.length ? '已删除电子书及朗读数据，但有警告：' + warnings.join('；')
+            : '已删除电子书及其朗读数据',
+          warnings.length > 0
+        );
         await load(true);
+        await loadRemoteStatus(true);
       }
     } catch (err) {
       toast(err.message, true);
@@ -4041,7 +4300,6 @@
     $('#browseBookInfo').innerHTML = '';
     $('#browseVoices').innerHTML = '';
     $('#browseChapters').innerHTML = '';
-    $('#browseLocalBook').innerHTML = '';
     $('#browseMatchHint').textContent = '';
     $('#browseSelectedLabel').textContent = '已选 0 章';
     $('#browseChapterHint').textContent = '';
@@ -4084,8 +4342,7 @@
         return;
       }
       $('#browseNote').textContent = '服务端共 ' + b.books.length + ' 本书。选择一本查看 AI 音色与章节，' +
-        '右侧可选本地书籍按内容 md5 对齐后下载。';
-      renderBrowseLocalOptions();
+        '本地书库有内容 md5 匹配的书时可以直接下载。';
       renderBrowseBooks();
       if (b.books.length) {
         await selectBrowseBook(b.books[0].book_id);
@@ -4101,22 +4358,6 @@
     } finally {
       if (token === b.requestToken) $('#btnBrowseRefresh').disabled = false;
     }
-  }
-
-  function renderBrowseLocalOptions() {
-    const b = S.browse;
-    if (!b) return;
-    const sel = $('#browseLocalBook');
-    const books = (b.localBooks || []).filter(row =>
-      row.book_exists || row.book_md5 || row.chapters);
-    sel.innerHTML = '<option value="">只看，不下载</option>' + books.map(row =>
-      '<option value="' + esc(row.id) + '">' + esc(row.name) +
-        (row.book_md5 ? ' · ' + esc(String(row.book_md5).slice(0, 8)) : ' · 未算 md5') +
-        (row.chapters ? ' · ' + row.chapters + ' 章' : '') +
-        (row.book_exists ? '' : ' · 电子书文件缺失') +
-      '</option>'
-    ).join('');
-    sel.value = b.localBookId && books.some(row => row.id === b.localBookId) ? b.localBookId : '';
   }
 
   function renderBrowseBooks() {
@@ -4136,10 +4377,8 @@
       const candidates = book.local_candidates || [];
       const localTag = candidates.length
         ? '<span class="ok">本地：' + esc(candidates[0].name) +
-          (candidates[0].match_reason && candidates[0].match_reason !== 'name' &&
-           candidates[0].match_reason !== 'normalized'
-            ? '（内容 md5 匹配）' : '') + '</span>'
-        : '<span>本地无同名书</span>';
+          (candidates[0].content_match ? '（内容 md5 匹配）' : '') + '</span>'
+        : '<span>本地无匹配书</span>';
       return '<button type="button" class="browse-book' +
         (book.book_id === b.bookId ? ' active' : '') + '" data-browse-book="' +
         esc(book.book_id) + '" title="' + esc(book.name || book.book_id) + '">' +
@@ -4158,13 +4397,16 @@
     if (!book) return;
     b.bookId = bookId;
     renderBrowseBooks();
-    if (!b.localBookId) {
-      const candidates = book.local_candidates || [];
-      const pick = candidates.find(row => row.identity_cached) || candidates[0];
-      if (pick) b.localBookId = pick.id;
-      else if ((b.localBooks || []).length === 1) b.localBookId = b.localBooks[0].id;
-      renderBrowseLocalOptions();
-    }
+    /* 不再让用户选本地书：按内容 md5 / 章节 md5 自动匹配本地书库里的同一本书。
+       切换服务端书籍时必须重新匹配，否则会拿上一本的本地书去比章节 md5。 */
+    const candidates = (book.local_candidates || []).slice().sort((a, b) =>
+      (Number(!!b.content_match) - Number(!!a.content_match)) ||
+      (Number(!!b.identity_cached) - Number(!!a.identity_cached))
+    );
+    const pick = candidates.find(row => row.content_match) ||
+      candidates.find(row => row.identity_cached) ||
+      candidates[0];
+    b.localBookId = pick ? String(pick.id) : '';
     await loadBrowseDetail();
   }
 
@@ -4189,7 +4431,6 @@
       b.detail = data;
       b.localBooks = data.local_books || b.localBooks;
       b.loading = false;
-      renderBrowseLocalOptions();
       const chapters = data.chapters || [];
       const variants = (data.remote_book && data.remote_book.voices) || [];
       if (preserveSelection) {
@@ -4301,7 +4542,7 @@
 
     const hint = $('#browseMatchHint');
     if (!local) {
-      hint.textContent = '选择本地书籍后可按章节 md5 对齐';
+      hint.textContent = '没有找到内容 md5 匹配的本地书籍，无法下载';
     } else if (local.error) {
       hint.innerHTML = '<span style="color:var(--danger)">' + esc(local.error) + '</span>';
     } else {
@@ -4309,7 +4550,8 @@
         (local.chapters_matched || 0) + '/' + (local.chapters_total || 0) + ' 章' +
         (local.aligned ? '（整本一致）' :
           local.match_kind === 'source_md5' ? '（源文件内容一致，按章节序号对齐）' :
-          local.match_kind === 'chapter_md5+source_md5' ? '（按章节 md5 + 源文件内容对齐）' : '');
+          local.match_kind === 'chapter_md5+source_md5' ? '（按章节 md5 + 源文件内容对齐）' :
+          !local.chapters_matched ? '（章节 md5 未匹配，无法下载）' : '');
     }
     updateBrowseSelection();
   }
@@ -4391,7 +4633,7 @@
       !selected.length || !b.selectedVoices.size || allLocal;
     let disabledReason = '';
     if (!b.running && !b.loading) {
-      if (!b.localBookId) disabledReason = '先选择「下载到本地」的书籍';
+      if (!b.localBookId) disabledReason = '没有找到内容 md5 / 章节 md5 匹配的本地书籍，无法下载';
       else if (!selected.length) disabledReason = '先勾选要下载的章节（章节 md5 未对上的会被禁用）';
       else if (!b.selectedVoices.size) disabledReason = '先勾选要下载的音色';
       else if (allLocal) disabledReason = '所选音色和章节已经全部在本地，无需重复下载';
@@ -4420,7 +4662,6 @@
       : '所选音色在所选章节下没有本地朗读数据';
     $$('#browseVoices input[data-browse-voice]').forEach(cb => { cb.disabled = !!b.running; });
     $$('#browseChapters input[data-browse-chapter]').forEach(cb => { cb.disabled = !!b.running; });
-    $('#browseLocalBook').disabled = !!b.running;
     $('#btnBrowseRefresh').disabled = !!b.running;
     const hint = $('#browseChapterHint');
     if (stats) {
@@ -4515,7 +4756,10 @@
   async function startBrowseDownload(downloadOnly) {
     const b = S.browse;
     if (!b || b.running || !b.detail) return;
-    if (!b.localBookId) { toast('先选择下载到哪本本地书籍', true); return; }
+    if (!b.localBookId) {
+      toast('没有找到内容 md5 / 章节 md5 匹配的本地书籍，请先把同一本书导入书库', true);
+      return;
+    }
     const chapters = Array.from(b.selectedChapters).sort((a, c) => a - c);
     if (!chapters.length) { toast('先勾选要下载的章节', true); return; }
     const variants = ((b.detail.remote_book || {}).voices) || [];
@@ -4580,7 +4824,10 @@
   async function deleteBrowseSelected() {
     const b = S.browse;
     if (!b || b.running || b.loading || !b.detail) return;
-    if (!b.localBookId) { toast('先选择「下载到本地」的书籍', true); return; }
+    if (!b.localBookId) {
+      toast('没有找到内容 md5 / 章节 md5 匹配的本地书籍', true);
+      return;
+    }
     const chapters = Array.from(b.selectedChapters).sort((a, c) => a - c);
     if (!chapters.length) { toast('先勾选要删除的章节', true); return; }
     const variants = ((b.detail.remote_book || {}).voices) || [];
@@ -4720,12 +4967,6 @@
     if (S.browse.running) return;
     selectBrowseBook(btn.dataset.browseBook);
   });
-  $('#browseLocalBook').addEventListener('change', e => {
-    const b = S.browse;
-    if (!b || b.running) return;
-    b.localBookId = e.target.value;
-    loadBrowseDetail();
-  });
   $('#browseVoices').addEventListener('change', e => {
     const cb = e.target.closest('input[data-browse-voice]');
     if (!cb || !S.browse) return;
@@ -4862,7 +5103,10 @@
   $('#btnCopyData').addEventListener('click', () => {
     if (S.data) copyText(S.data.data_dir);
   });
-  $('#btnRefresh').addEventListener('click', () => load().then(() => toast('已刷新')));
+  $('#btnRefresh').addEventListener('click', () => load().then(() => {
+    loadRemoteStatus(true);
+    toast('已刷新');
+  }));
 
   $('#btnAddBook').addEventListener('click', () => openBookDialog(null));
   $('#btnAddService').addEventListener('click', () => openServiceDialog(null));
@@ -4873,10 +5117,7 @@
   $('#serviceSearch').addEventListener('input', e => { S.serviceSearch = e.target.value.trim(); renderServices(); });
 
   $('#books').addEventListener('click', onBookAction);
-  $('#books').addEventListener('dragstart', onBookDragStart);
-  $('#books').addEventListener('dragover', onBookDragOver);
-  $('#books').addEventListener('drop', onBookDrop);
-  $('#books').addEventListener('dragend', onBookDragEnd);
+  $('#books').addEventListener('pointerdown', onBookPointerDown);
   $('#books').addEventListener('keydown', e => {
     if (e.key !== 'Enter' && e.key !== ' ') return;
     const block = e.target.closest('.path-block.clickable');

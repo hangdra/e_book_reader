@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""阅读器实时逐句合成 / 下一章预取的关键逻辑与脚本语法。"""
+"""阅读器逐段实时合成 / 服务端语料下载 / 下一章预取的关键逻辑与脚本语法。"""
 
 from __future__ import annotations
 
@@ -14,19 +14,38 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ReaderLiveTests(unittest.TestCase):
-    def test_reader_has_live_sentence_synth_and_thirty_second_prefetch(self) -> None:
+    def test_reader_has_paragraph_synth_and_sixty_second_prefetch(self) -> None:
         html = (ROOT / "ds2V2.html").read_text(encoding="utf-8")
         for marker in (
             "function ensureLiveAudio",
             "function playLiveAi",
             "function maybePrefetchNextChapter",
             "function prewarmNextChapterLive",
+            "function buildLiveParagraphChunks",
+            "function startLiveAiParagraph",
+            "function requestWholeChapterPrefetch",
+            "function downloadVoiceChapterIfAvailable",
+            "function showCorpusWaitPrompt",
             "/api/v1/tts",
-            "remain > 30000",
-            "AI 音色实时逐句合成",
-            "剩余 &gt;30s 整章合成",
+            "LIVE_PREFETCH_REMAIN_MS = 60000",
+            "remain > 60000",
+            "idx > state.current + 2",
+            "download_only: true",
+            "max_chars",
+            "got !== wanted",
+            "function resetChapterVoiceCache",
+            "function statusForSelectedVoice",
+            "LIVE_TTS_TIMEOUT_MIN_MS",
+            "合成超时",
+            "overwrite: false",
+            "不同音色在本地和服务器分别保存",
+            "AI 音色实时逐段合成",
+            "正在下载/合成",
+            "本章剩余 &gt;60s",
         ):
             self.assertIn(marker, html)
+        self.assertNotIn("id=\"genOverwrite\"", html)
+        self.assertNotIn("覆盖已生成", html)
 
     def test_inline_reader_script_parses(self) -> None:
         node = shutil.which("node") or shutil.which("node.exe")

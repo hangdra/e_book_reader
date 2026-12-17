@@ -250,6 +250,10 @@ class EbookLibraryEndToEndTests(unittest.TestCase):
         self.assertEqual(
             body["book"]["identity"]["book_md5"], expected["summary"]["book_md5"]
         )
+        # 管理页「电子书」区要显示全书字数
+        self.assertEqual(
+            body["book"]["identity"]["chars"], expected["summary"]["chars"]
+        )
 
         # 3. 本地内容 md5 与 bookid 计算一致（章节 md5 逐条对平）
         status, ident = self.api("GET", f"/api/library/books/{book_id}/identity")

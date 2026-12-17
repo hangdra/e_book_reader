@@ -245,6 +245,7 @@ TTS_SYNTH_POLL_SEC = 2.0        # 轮询朗读服务合成任务的间隔
 TTS_SYNTH_MAX_WAIT = 24 * 3600  # 单次合成最多等 24 小时（长篇小说整本合成很慢）
 TTS_STOP_MAX_WAIT = 300.0       # 停止朗读服务上一轮合成任务的最长等待时间
 MAX_CHAPTER_MD5S = 2000         # 批量章节 md5 查询上限（与朗读服务一致）
+REMOTE_STATUS_TTL = 60.0        # 管理页"远端是否还有可下载数据"的后台扫描间隔（秒）
 SAFE_FILENAME_RE = re.compile(r"[^\w\u4e00-\u9fff()（）【】\[\]·.,，、_+\- ]+", re.UNICODE)
 BAD_PATH_CHARS_RE = re.compile(r"[\x00-\x1f<>:\"/\\|?*]+")
 
@@ -524,6 +525,14 @@ class Library:
         self._content_cache: dict[str, dict] = {}
         self._reader_html = None
         self._reader_mtime = None
+        # 远端服务是否还有本地没有的语料：由后台线程扫描，结果缓存后给管理页用，
+        # 这样 /api/library/state 不会被朗读服务的网络请求拖慢。
+        self._remote_scan_lock = threading.Lock()
+        self._remote_scanning = False
+        self._remote_status_books: dict[str, dict] = {}
+        self._remote_status_services: list[dict] = []
+        self._remote_status_scanned_at = ""
+        self._remote_status_ts = 0.0
         self.ensure()
 
     # ---- 初始化 ---------------------------------------------------------
@@ -832,6 +841,160 @@ class Library:
                         total += as_int(chunk.get("duration_ms"), 0)
         return total
 
+    @staticmethod
+    def _expected_chapter_sentences(content: dict) -> dict[int, int]:
+        """从内容指纹里取每章应有多少句；没有内容指纹时返回空字典。"""
+        rows = content.get("chapters") if isinstance(content, dict) else []
+        if not isinstance(rows, list):
+            return {}
+        out: dict[int, int] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            try:
+                chapter_index = int(row.get("index"))
+            except (TypeError, ValueError):
+                continue
+            if chapter_index >= 0:
+                out[chapter_index] = max(0, as_int(row.get("sentences"), 0))
+        return out
+
+    @staticmethod
+    def _corpus_audio_files(corpus_dir: Path) -> set[str]:
+        try:
+            return set(os.listdir(corpus_dir))
+        except OSError:
+            return set()
+
+    @staticmethod
+    def _merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        if not intervals:
+            return []
+        ordered = sorted(intervals)
+        merged: list[tuple[int, int]] = [ordered[0]]
+        for start, end in ordered[1:]:
+            last_start, last_end = merged[-1]
+            if start > last_end:
+                merged.append((start, end))
+            elif end > last_end:
+                merged[-1] = (last_start, end)
+        return merged
+
+    @staticmethod
+    def _chapter_covered_intervals(chapter: dict | None,
+                                   names: set[str]) -> list[tuple[int, int]]:
+        """这一章本地有效音频覆盖的句子区间（分段 first/count 合并后）。
+
+        只有音频文件与分段 manifest 都在目录里时才计入，避免 index.json 残留
+        但文件已经被删掉时误报"全书准备完成"。
+        """
+        if not isinstance(chapter, dict):
+            return []
+        intervals: list[tuple[int, int]] = []
+        chunks = chapter.get("chunks") if isinstance(chapter.get("chunks"), list) else []
+        for chunk in chunks:
+            if not isinstance(chunk, dict):
+                continue
+            file_name = str(chunk.get("file") or "")
+            manifest_name = str(chunk.get("manifest") or "")
+            if (not file_name or not manifest_name
+                    or file_name not in names or manifest_name not in names):
+                continue
+            first = as_int(chunk.get("first"), 0)
+            count = as_int(chunk.get("count"), 0)
+            if first < 0 or count <= 0:
+                continue
+            intervals.append((first, first + count))
+        return Library._merge_intervals(intervals)
+
+    @staticmethod
+    def _covered_sentence_count(intervals: list[tuple[int, int]]) -> int:
+        return sum(end - start for start, end in intervals)
+
+    @classmethod
+    def _chapter_covered_sentences(cls, chapter: dict | None, names: set[str]) -> int:
+        return cls._covered_sentence_count(
+            cls._chapter_covered_intervals(chapter, names)
+        )
+
+    def _local_coverage(self, book: dict, content: dict, audio: Path | None,
+                        corpus_indexes: dict[str, dict]) -> dict:
+        """按音色算本地句级覆盖，返回所有本地音色并集是否覆盖全书。
+
+        "完整"要求内容指纹里的每一章都有对应的本地分段，且分段覆盖的句子数
+        不少于该章应有的句子数；不同音色可以分别覆盖不同章节/句子。
+        """
+        result = {"full_cover": False, "full_voice": None, "voices": {}}
+        expected = self._expected_chapter_sentences(content)
+        if not audio or not corpus_indexes or not expected or sum(expected.values()) <= 0:
+            return result
+        chapter_intervals: dict[int, list[tuple[int, int]]] = {
+            chapter_index: [] for chapter_index in expected
+        }
+        for key, index in corpus_indexes.items():
+            if not isinstance(index, dict):
+                continue
+            chapter_map = self._index_chapter_map(index)
+            names = self._corpus_audio_files(self._corpus_dir(audio, key))
+            chapters: dict[int, dict] = {}
+            full = True
+            for chapter_index, expected_sentences in expected.items():
+                intervals = self._chapter_covered_intervals(
+                    chapter_map.get(chapter_index), names
+                )
+                chapter_intervals[chapter_index].extend(intervals)
+                covered = self._covered_sentence_count(intervals)
+                complete = True if expected_sentences <= 0 else covered >= expected_sentences
+                if not complete:
+                    full = False
+                chapters[chapter_index] = {
+                    "expected": expected_sentences,
+                    "covered": min(covered, expected_sentences),
+                    "complete": complete,
+                }
+            voice = {
+                "key": key,
+                "voice_id": str(index.get("voice_id") or ""),
+                "voice_name": str(index.get("voice_name") or ""),
+                "complete": full,
+                "chapters": chapters,
+                    }
+            result["voices"][key] = voice
+            if full:
+                if result["full_voice"] is None:
+                    result["full_voice"] = {
+                        "key": key,
+                        "voice_id": voice["voice_id"],
+                        "voice_name": voice["voice_name"],
+                    }
+        # "每一句话都有本地朗读语料"按所有本地音色的并集计算：不同音色可以
+        # 分别覆盖不同章节/句子；只要内容指纹里的每一章都被并集覆盖完整即可。
+        if result["voices"]:
+            result["full_cover"] = all(
+                expected_sentences <= 0
+                or self._covered_sentence_count(
+                    self._merge_intervals(chapter_intervals[chapter_index])
+                ) >= expected_sentences
+                for chapter_index, expected_sentences in expected.items()
+            )
+        return result
+
+    def _local_corpus_indexes(self, book: dict, audio: Path | None) -> dict[str, dict]:
+        if not audio or not audio.is_dir():
+            return {}
+        keys: list[str] = []
+        if self._legacy_has_data(audio):
+            keys.append("legacy")
+        for directory in self._iter_voice_dirs(audio):
+            keys.append(f"{VOICES_DIRNAME}/{directory.name}")
+        indexes: dict[str, dict] = {}
+        for key in keys:
+            try:
+                indexes[key] = self._read_corpus_index(book, audio, key)
+            except ApiError:
+                continue
+        return indexes
+
     def _book_public(self, book: dict, progress_items: dict) -> dict:
         raw_book = str(book.get("book_path") or "")
         raw_audio = str(book.get("audio_dir") or "")
@@ -856,6 +1019,8 @@ class Library:
         audio_duration_ms = 0
         voice_dirs: list[str] = []
         voice_data_dirs: list[str] = []
+        coverage = {"full_cover": False, "full_voice": None, "voices": {}}
+        content = book.get("content") if isinstance(book.get("content"), dict) else {}
         if audio_exists:
             audio_size = self._tree_size(audio_abs)
             legacy_data = self._legacy_has_data(audio_abs)
@@ -873,11 +1038,23 @@ class Library:
             if legacy_data:
                 corpus_keys.append("legacy")
             corpus_keys.extend(f"{VOICES_DIRNAME}/{name}" for name in voice_data_dirs)
-            audio_duration_ms = self._corpus_duration_ms(book, audio_abs, corpus_keys)
+            corpus_indexes: dict[str, dict] = {}
+            for key in corpus_keys:
+                try:
+                    index = self._read_corpus_index(book, audio_abs, key)
+                except ApiError:
+                    continue
+                corpus_indexes[key] = index
+                for chapter in index.get("chapters") or []:
+                    if not isinstance(chapter, dict):
+                        continue
+                    for chunk in chapter.get("chunks") or []:
+                        if isinstance(chunk, dict):
+                            audio_duration_ms += as_int(chunk.get("duration_ms"), 0)
+            coverage = self._local_coverage(book, content, audio_abs, corpus_indexes)
         voice_count = (1 if audio_exists and self._legacy_has_data(audio_abs) else 0) + len(voice_data_dirs)
         bid = str(book.get("id") or "")
         progress = progress_items.get(f"lib:{bid}") if bid else None
-        content = book.get("content") if isinstance(book.get("content"), dict) else {}
         identity = None
         if content:
             same_file = book_size is not None and int(content.get("file_size") or -1) == int(book_size)
@@ -888,6 +1065,7 @@ class Library:
                 "md5_version": int(content.get("md5_version") or bookid.MD5_VERSION),
                 "chapters": len(content.get("chapters") or []),
                 "sentences": int(content.get("sentences") or 0),
+                "chars": int(content.get("chars") or 0),
                 "updated_at": content.get("updated_at") or "",
                 "stale": not same_file,
             }
@@ -909,6 +1087,10 @@ class Library:
             "audio_duration_ms": audio_duration_ms,
             "audio_voice_count": voice_count,
             "audio_voice_dirs": voice_data_dirs,
+            "audio_full_cover": bool(coverage.get("full_cover")),
+            "audio_full_cover_voice": coverage.get("full_voice"),
+            "audio_remote_downloadable": False,
+            "audio_remote_services": [],
             "book_in_data": book_in_data,
             "audio_in_data": audio_in_data,
             "fully_in_data": book_in_data and audio_in_data,
@@ -974,6 +1156,197 @@ class Library:
             write_json_file(self.books_file, doc)
         return {"ok": True, "ids": ordered}
 
+    # ---- 远端朗读服务是否还有本地没有的语料 -----------------------------
+
+    def _remote_status_snapshot_unlocked(self) -> dict:
+        return {
+            "scanning": bool(self._remote_scanning),
+            "scanned_at": self._remote_status_scanned_at,
+            "books": copy.deepcopy(self._remote_status_books),
+            "services": copy.deepcopy(self._remote_status_services),
+        }
+
+    def remote_status_snapshot(self) -> dict:
+        with self._remote_scan_lock:
+            return self._remote_status_snapshot_unlocked()
+
+    @staticmethod
+    def _apply_remote_status(public: dict, book_status: dict) -> dict:
+        entry = book_status.get(str(public.get("id") or "")) or {}
+        public["audio_remote_downloadable"] = bool(entry.get("downloadable"))
+        public["audio_remote_services"] = copy.deepcopy(entry.get("services") or [])
+        return public
+
+    def start_remote_status_scan(self, force: bool = False) -> dict:
+        """按需启动后台扫描；管理页轮询本方法返回的快照即可，不会阻塞。"""
+        with self._remote_scan_lock:
+            now = time.time()
+            if self._remote_scanning or (
+                not force
+                and self._remote_status_ts
+                and now - self._remote_status_ts < REMOTE_STATUS_TTL
+            ):
+                return self._remote_status_snapshot_unlocked()
+            self._remote_scanning = True
+        threading.Thread(
+            target=self._remote_status_worker,
+            name="ebook-remote-status",
+            daemon=True,
+        ).start()
+        return self.remote_status_snapshot()
+
+    def remote_availability(self, force: bool = False) -> dict:
+        return self.start_remote_status_scan(force=force)
+
+    def _remote_status_worker(self) -> None:
+        try:
+            self._scan_remote_availability()
+        except Exception:  # noqa: BLE001
+            LOG.warning("扫描远端朗读数据失败", exc_info=True)
+            with self._remote_scan_lock:
+                self._remote_status_scanned_at = now_iso()
+                self._remote_status_ts = time.time()
+        finally:
+            with self._remote_scan_lock:
+                self._remote_scanning = False
+
+    @staticmethod
+    def _remote_extra_from_corpora(data: dict, coverage: dict) -> dict | None:
+        """对比 readaloud_corpora 的远端/本地矩阵，找出远端有而本地没有的音色章节。"""
+        remote = data.get("remote") if isinstance(data.get("remote"), dict) else {}
+        if not remote.get("available") or not remote.get("book_id"):
+            return None
+        voices = (coverage or {}).get("voices") if isinstance(coverage, dict) else {}
+        voices = voices if isinstance(voices, dict) else {}
+        chapters = data.get("chapters") if isinstance(data.get("chapters"), list) else []
+        extra_chapters: set[int] = set()
+        extra_cells = 0
+        extra_chunks = 0
+        extra_voices: set[str] = set()
+        for chapter in chapters:
+            if not isinstance(chapter, dict):
+                continue
+            try:
+                chapter_index = int(chapter.get("index"))
+            except (TypeError, ValueError):
+                continue
+            local_cells = [
+                row for row in (chapter.get("local") or [])
+                if isinstance(row, dict)
+            ]
+            for cell in chapter.get("voices") or []:
+                if not isinstance(cell, dict):
+                    continue
+                chunks_done = as_int(cell.get("chunks_done"), 0)
+                if chunks_done <= 0:
+                    continue
+                voice_id = str(cell.get("voice_id") or "")
+                matched = [
+                    row for row in local_cells
+                    if not voice_id or str(row.get("voice_id") or "") == voice_id
+                ]
+                local_complete = False
+                for row in matched:
+                    key = str(row.get("key") or "")
+                    info = voices.get(key) if isinstance(voices.get(key), dict) else {}
+                    chapter_info = (info.get("chapters") or {}).get(chapter_index)
+                    if isinstance(chapter_info, dict):
+                        if chapter_info.get("complete"):
+                            local_complete = True
+                            break
+                    elif as_int(row.get("chunks"), 0) >= chunks_done:
+                        local_complete = True
+                        break
+                if local_complete:
+                    continue
+                extra_chapters.add(chapter_index)
+                extra_cells += 1
+                extra_chunks += chunks_done
+                if voice_id:
+                    extra_voices.add(voice_id)
+        if not extra_chapters:
+            return None
+        return {
+            "chapters": sorted(extra_chapters),
+            "cells": extra_cells,
+            "chunks": extra_chunks,
+            "voices": sorted(extra_voices),
+        }
+
+    def _scan_remote_availability(self) -> None:
+        with self.lock:
+            books_doc = read_json_file(self.books_file, {"version": 1, "books": []})
+            services_doc = read_json_file(self.services_file, {"version": 1, "services": []})
+            books = [
+                copy.deepcopy(book) for book in (books_doc.get("books") or [])
+                if isinstance(book, dict)
+            ]
+            services = [
+                copy.deepcopy(service) for service in (services_doc.get("services") or [])
+                if isinstance(service, dict)
+            ]
+        service_rows: list[dict] = []
+        for service in services:
+            service_id = str(service.get("id") or "")
+            try:
+                base = normalize_service_url(service.get("url"))
+            except ApiError:
+                continue
+            if not service_id:
+                continue
+            service_rows.append({
+                "id": service_id,
+                "name": str(service.get("name") or service_id),
+                "url": base,
+                "is_default": bool(service.get("is_default")),
+            })
+
+        results: dict[str, dict] = {}
+        for book in books:
+            book_id = str(book.get("id") or "")
+            if not book_id:
+                continue
+            content = self._cached_identity(book)
+            if not content:
+                try:
+                    content = self._load_content(book)["summary"]
+                except ApiError:
+                    content = {}
+                except Exception:  # noqa: BLE001
+                    content = {}
+            audio = self.resolve_audio(book)
+            coverage = self._local_coverage(
+                book, content, audio, self._local_corpus_indexes(book, audio)
+            )
+            entry = {"downloadable": False, "services": []}
+            for service in service_rows:
+                try:
+                    data = self.readaloud_corpora(book_id, service_id=service["id"])
+                except ApiError:
+                    continue
+                except Exception:  # noqa: BLE001
+                    LOG.warning(
+                        "扫描《%s》的远端朗读数据失败", book.get("name"), exc_info=True
+                    )
+                    continue
+                extra = self._remote_extra_from_corpora(data, coverage)
+                if not extra:
+                    continue
+                entry["services"].append({
+                    "id": service["id"],
+                    "name": service["name"],
+                    "url": service["url"],
+                    **extra,
+                })
+            entry["downloadable"] = bool(entry["services"])
+            results[book_id] = entry
+
+        with self._remote_scan_lock:
+            self._remote_status_books = results
+            self._remote_status_services = service_rows
+            self._remote_status_scanned_at = now_iso()
+            self._remote_status_ts = time.time()
+
     def state(self) -> dict:
         with self.lock:
             books_doc = read_json_file(self.books_file, {"version": 1, "books": []})
@@ -987,6 +1360,9 @@ class Library:
             self._prime_identities(raw_books)
             raw_books = self._ordered_books(raw_books, books_doc.get("book_order"))
             books = [self._book_public(b, progress_items) for b in raw_books]
+            remote_books = self.remote_status_snapshot().get("books") or {}
+            for book in books:
+                self._apply_remote_status(book, remote_books)
             services = [self._service_public(s) for s in services_doc.get("services", []) if isinstance(s, dict)]
             services.sort(key=lambda s: (not bool(s.get("is_default")), str(s.get("created_at") or "")))
             return {
@@ -1044,7 +1420,9 @@ class Library:
                 if isinstance(book, dict) and str(book.get("id")) == str(book_id):
                     progress_doc = read_json_file(self.progress_file, {"version": 1, "items": {}})
                     items = progress_doc.get("items") if isinstance(progress_doc.get("items"), dict) else {}
-                    return self._book_public(book, items)
+                    public = self._book_public(book, items)
+                    remote_books = self.remote_status_snapshot().get("books") or {}
+                    return self._apply_remote_status(public, remote_books)
         raise ApiError(404, "书库里没有这本书")
 
     # ---- 内容指纹（电子书 / 章节 / 句子 md5） ---------------------------
@@ -1453,12 +1831,81 @@ class Library:
             return {"book": self._book_public(target, items)}
 
     def delete_book(self, book_id: str) -> dict:
+        """删除书籍记录，同时删除它的电子书文件和本地朗读数据目录。"""
         with self.lock:
             doc = read_json_file(self.books_file, {"version": 1, "books": []})
             books = doc.get("books") or []
             target = next((b for b in books if isinstance(b, dict) and str(b.get("id")) == str(book_id)), None)
             if target is None:
                 raise ApiError(404, "书库里没有这本书")
+            warnings: list[str] = []
+            deleted: list[str] = []
+            other_books = [b for b in books if isinstance(b, dict) and b is not target]
+            other_book_paths = {
+                str(self.resolve_user_path(other.get("book_path")) or "")
+                for other in other_books
+            }
+            other_audio_paths = {
+                str(self.resolve_user_path(other.get("audio_dir")) or "")
+                for other in other_books
+            }
+            book_path = self.resolve_user_path(target.get("book_path"))
+            audio_path = self.resolve_audio(target)
+
+            def _safe_target(path: Path, kind: str) -> bool:
+                try:
+                    resolved = path.resolve()
+                except OSError:
+                    resolved = path
+                # 拒绝删除根目录、用户主目录，以及包含整个数据目录的路径。
+                if resolved == Path(resolved.anchor) or resolved == Path.home().resolve():
+                    warnings.append(f"拒绝删除{kind}：路径指向根目录或用户主目录")
+                    return False
+                if is_within(self.dir, resolved):
+                    warnings.append(f"拒绝删除{kind}：路径包含整个数据目录")
+                    return False
+                return True
+
+            if book_path:
+                key = str(book_path)
+                if key in other_book_paths:
+                    warnings.append("其他书籍记录仍在使用这个电子书文件，未删除文件")
+                elif book_path.is_file():
+                    if _safe_target(book_path, "电子书"):
+                        try:
+                            book_path.unlink()
+                            deleted.append(key)
+                        except OSError as exc:
+                            warnings.append(f"删除电子书失败：{exc}")
+                elif book_path.exists():
+                    warnings.append("电子书路径不是文件，未删除")
+
+            if audio_path:
+                key = str(audio_path)
+                protected_audio_dirs = {
+                    str(self.readaloud_dir.resolve()),
+                    str(self.books_dir.resolve()),
+                    str(self.backups_dir.resolve()),
+                }
+                nested_other = any(
+                    other and other != key and is_within(Path(other), audio_path)
+                    for other in (other_book_paths | other_audio_paths)
+                )
+                if key in other_audio_paths:
+                    warnings.append("其他书籍记录仍在使用这个朗读数据目录，未删除目录")
+                elif str(audio_path.resolve()) in protected_audio_dirs or nested_other:
+                    warnings.append("朗读数据目录包含其他书籍的文件或整个朗读数据根目录，未删除目录")
+                elif audio_path.is_dir():
+                    if _safe_target(audio_path, "朗读数据"):
+                        try:
+                            shutil.rmtree(audio_path)
+                            deleted.append(key)
+                        except OSError as exc:
+                            warnings.append(f"删除朗读数据失败：{exc}")
+                elif audio_path.exists():
+                    warnings.append("朗读数据路径不是文件夹，未删除目录")
+
+            public = self._book_public(target, {})
             doc["books"] = [b for b in books if b is not target]
             write_json_file(self.books_file, doc)
             progress_doc = read_json_file(self.progress_file, {"version": 1, "items": {}})
@@ -1466,7 +1913,22 @@ class Library:
             if isinstance(items, dict):
                 items.pop(f"lib:{book_id}", None)
                 write_json_file(self.progress_file, progress_doc, backup=False)
-            return {"ok": True, "deleted": book_id, "book": self._book_public(target, {})}
+            bookmarks_doc = read_json_file(self.bookmarks_file, {"version": 1, "items": {}})
+            bookmark_items = bookmarks_doc.get("items")
+            if isinstance(bookmark_items, dict) and bookmark_items.pop(f"lib:{book_id}", None) is not None:
+                write_json_file(self.bookmarks_file, bookmarks_doc, backup=False)
+            with self.lock:
+                self._content_cache.pop(str(book_id), None)
+            with self._remote_scan_lock:
+                self._remote_status_books.pop(str(book_id), None)
+                self._remote_status_ts = 0.0
+            return {
+                "ok": True,
+                "deleted": book_id,
+                "book": public,
+                "deleted_paths": deleted,
+                "warnings": warnings,
+            }
 
     @staticmethod
     def _unique_target(directory: Path, name: str) -> Path:
@@ -3557,7 +4019,22 @@ class Library:
                     reason = "text_md5"
                 if reason and row.get("id") not in seen_ids:
                     seen_ids.add(row.get("id"))
-                    matches.append({**row, "match_reason": reason})
+                    content_match = bool(
+                        (remote_md5 and row.get("book_md5") == remote_md5)
+                        or (remote_file_md5 and row.get("file_md5") == remote_file_md5)
+                        or (remote_text_md5 and row.get("text_md5") == remote_text_md5)
+                    )
+                    matches.append({
+                        **row,
+                        "match_reason": reason,
+                        "content_match": content_match,
+                    })
+            matches.sort(
+                key=lambda row: (
+                    0 if row.get("content_match") else 1,
+                    0 if row.get("identity_cached") else 1,
+                )
+            )
             book["local_candidates"] = matches[:5]
         payload["books"] = remote_books
         return payload
@@ -3891,6 +4368,9 @@ class Library:
             out.append({
                 "book_id": remote_id,
                 "name": str(item.get("name") or ""),
+                "md5": str(item.get("md5") or ""),
+                "file_md5": str(item.get("file_md5") or ""),
+                "text_md5": str(item.get("text_md5") or ""),
                 "total": as_int(item.get("total"), 0),
                 "storage_dir": str(item.get("storage_dir") or ""),
                 "voice_id": str(item.get("voice_id") or ""),
@@ -7450,6 +7930,13 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/library/state":
                 self._send_json(self.library.state())
                 return
+            if path == "/api/library/remote-availability":
+                force = str(query.get("refresh") or "").lower() in ("1", "true", "yes")
+                self._send_json(
+                    self.library.remote_availability(force=force),
+                    cache="no-store",
+                )
+                return
             if path == "/api/library/books":
                 self._send_json({"books": self.library.state()["books"]})
                 return
@@ -8164,6 +8651,8 @@ def main(argv=None) -> int:
         return 2
     # 老数据没有 content 字段：后台补算 md5，管理页刷新就能看到
     library.start_identity_scan()
+    # 后台检查远端朗读服务是否还有本地缺少的语料（管理页卡片黄色提示用）
+    library.start_remote_status_scan(force=True)
 
     try:
         httpd = AppServer((args.host, args.port), Handler, library)
