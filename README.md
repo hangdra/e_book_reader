@@ -10,7 +10,10 @@
 > **朗读服务端接口文档（合成语料等）**
 >
 > 文件：[接口文档.md](/Users/hangliu/Code/novel-tts-mac/docs/接口文档.md)
-> （mac端本机路径：`/Users/hangliu/Code/novel-tts-mac/docs/接口文档.md`）
+> （mac本机路径：`/Users/hangliu/Code/novel-tts-mac/docs/接口文档.md`）
+> 
+> 文件：[接口文档.md](file:///F:/code/voice_project/docs/接口文档.md)
+> （windows本机路径：`F:\code\voice_project\docs\接口文档.md`）
 >
 > 包含登记书 / 章节、按 md5 关联语料、触发与轮询合成任务、下载音频与 manifest、导出和音色列表等完整接口。
 > 该文档不在本仓库内，上面是本机绝对路径。
