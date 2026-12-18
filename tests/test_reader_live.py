@@ -42,10 +42,31 @@ class ReaderLiveTests(unittest.TestCase):
             "AI 音色实时逐段合成",
             "正在下载/合成",
             "本章剩余 &gt;60s",
+            "IS_APPLE_SAFARI",
+            "LOCAL_AUDIO_FORMAT",
+            "format=' + encodeURIComponent(LOCAL_AUDIO_FORMAT)",
         ):
             self.assertIn(marker, html)
         self.assertNotIn("id=\"genOverwrite\"", html)
         self.assertNotIn("覆盖已生成", html)
+
+    def test_click_play_stops_old_audio_before_async_setup(self) -> None:
+        html = (ROOT / "ds2V2.html").read_text(encoding="utf-8")
+        start = html.index("async function playFrom(idx)")
+        end = html.index("function afterPlaybackStarted", start)
+        body = html[start:end]
+        self.assertIn("点句即停", body)
+        stop = body.index("haltAll();")
+        settings = body.index("await refreshPauseSettings();")
+        self.assertLess(stop, settings)
+
+    def test_click_on_current_sentence_also_jumps_to_it(self) -> None:
+        html = (ROOT / "ds2V2.html").read_text(encoding="utf-8")
+        start = html.index("  content.addEventListener('click'")
+        end = html.index("$('#btnOpen')", start)
+        body = html[start:end]
+        self.assertIn("playFrom(idx);", body)
+        self.assertNotIn("tts.idx === idx", body)
 
     def test_inline_reader_script_parses(self) -> None:
         node = shutil.which("node") or shutil.which("node.exe")

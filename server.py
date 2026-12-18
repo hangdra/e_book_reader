@@ -429,6 +429,30 @@ def audio_format_from_filename(name) -> str:
     return AUDIO_EXT_FORMAT.get(Path(str(name or "")).suffix.lower(), "")
 
 
+def needs_safari_audio_format(user_agent) -> bool:
+    """是否是需要 M4A 的 Apple WebKit 客户端。
+
+    正常情况阅读器会显式带 ``format=m4a``；这里再按 UA 兜底，让还没刷新的
+    iPad / Safari 旧页面也能拿到可准确 seek 的音频，而不是继续播 Ogg Opus。
+    """
+    ua = str(user_agent or "")
+    if not ua:
+        return False
+    # 所有 iOS / iPadOS 浏览器都使用 WebKit / AVFoundation。
+    if any(token in ua for token in ("iPad", "iPhone", "iPod")):
+        return True
+    # iPadOS 桌面模式下的 Chrome 会伪装成 Macintosh + CriOS。
+    if "CriOS" in ua and "Macintosh" in ua:
+        return True
+    # macOS Safari：有 Safari，且不是 Chromium / Firefox 系。
+    if "Safari" in ua and not any(
+        token in ua
+        for token in ("Chrome", "CriOS", "Chromium", "Edg", "OPR", "FxiOS", "Firefox")
+    ):
+        return True
+    return False
+
+
 def find_ffmpeg() -> str:
     """找一个可用的 ffmpeg：环境变量 > PATH > imageio-ffmpeg 自带二进制。"""
     for env_name in ("EBOOK_FFMPEG", "FFMPEG_BINARY"):
@@ -523,6 +547,9 @@ class Library:
         self.sync_job_ids: list[str] = []
         self.sync_active_id: str | None = None
         self._content_cache: dict[str, dict] = {}
+        # Safari / iPad 的 WebKit 不能可靠播放 Ogg Opus；请求时把本地语料按需转成 M4A 缓存。
+        self._transcode_locks: dict[str, threading.Lock] = {}
+        self._transcode_locks_guard = threading.Lock()
         self._reader_html = None
         self._reader_mtime = None
         # 远端服务是否还有本地没有的语料：由后台线程扫描，结果缓存后给管理页用，
@@ -2476,6 +2503,101 @@ class Library:
         if not path.is_file():
             raise ApiError(404, "文件不存在")
         return path
+
+    def readaloud_audio_for_format(self, source: Path, fmt: str = "") -> Path:
+        """给需要兼容格式的浏览器返回可播放的朗读音频。
+
+        Safari / iOS 的 WebKit 对 Ogg Opus 的 ``canPlayType`` 会返回 ``probably``，
+        实际播放却会失败或在中途停住；书库里旧语料大多是 ``.opus``。这里按需用
+        ffmpeg 转成 M4A 并缓存，不改变原始语料和 manifest，阅读器仍按原句时间戳播放。
+        """
+        fmt = str(fmt or "").strip().lower()
+        if fmt in ("aac", "mp4", "m4a"):
+            fmt = "m4a"
+        if fmt != "m4a":
+            raise ApiError(400, "不支持的朗读音频格式")
+        ext = source.suffix.lower()
+        # M4A / MP3 / WAV 是 Apple 设备可直接播放的格式，不需要转码。
+        if ext in (".m4a", ".mp3", ".wav"):
+            return source
+        if ext not in AUDIO_EXTENSIONS:
+            return source
+        try:
+            source_stat = source.stat()
+        except OSError as exc:
+            raise ApiError(404, f"源音频文件不存在：{exc}") from exc
+        key = hashlib.sha1(
+            (fmt + "|" + str(source.resolve())).encode("utf-8")
+        ).hexdigest()[:16]
+        cache_dir = self.dir / ".cache" / "readaloud-audio"
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ApiError(500, f"创建转码缓存目录失败：{exc}") from exc
+        output = cache_dir / f"{source.stem}-{key}.{fmt}"
+        lock = self._transcode_lock(key)
+        with lock:
+            if output.is_file():
+                try:
+                    out_stat = output.stat()
+                    if out_stat.st_size > 0 and out_stat.st_mtime_ns >= source_stat.st_mtime_ns:
+                        return output
+                except OSError:
+                    pass
+            ffmpeg = find_ffmpeg()
+            if not ffmpeg:
+                raise ApiError(
+                    500,
+                    "本机没有找到 ffmpeg，无法为 Safari / iPad 转码朗读音频；"
+                    "请安装 ffmpeg，或执行 pip install imageio-ffmpeg",
+                )
+            tmp = cache_dir / (
+                f".{source.stem}-{key}-{os.getpid()}-{threading.get_ident()}.{fmt}"
+            )
+            cmd = [
+                ffmpeg, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-i", str(source), "-vn",
+                "-c:a", "aac", "-b:a", "32k", "-movflags", "+faststart",
+                str(tmp),
+            ]
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=900,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    lines = [
+                        line.strip() for line in (proc.stderr or "").splitlines()
+                        if line.strip()
+                    ]
+                    detail = lines[-1] if lines else f"退出码 {proc.returncode}"
+                    raise ApiError(500, f"转码朗读音频失败：{detail}")
+                if not tmp.is_file() or tmp.stat().st_size <= 0:
+                    raise ApiError(500, "转码朗读音频失败：ffmpeg 没有生成输出文件")
+                os.replace(tmp, output)
+            except OSError as exc:
+                raise ApiError(500, f"转码朗读音频失败：{exc}") from exc
+            except subprocess.TimeoutExpired as exc:
+                raise ApiError(500, "转码朗读音频超时") from exc
+            finally:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return output
+
+    def _transcode_lock(self, key: str) -> threading.Lock:
+        with self._transcode_locks_guard:
+            lock = self._transcode_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._transcode_locks[key] = lock
+            return lock
 
     # ---- 本机历史朗读数据压缩（ffmpeg 逐块转码） ---------------------------
 
@@ -8060,6 +8182,13 @@ class Handler(BaseHTTPRequestHandler):
                     file_path = self.library.resolve_readaloud_file(
                         book, rest[1], query.get("voice") or ""
                     )
+                    fmt = (query.get("format") or "").strip().lower()
+                    if not fmt and needs_safari_audio_format(
+                        self.headers.get("User-Agent") or ""
+                    ):
+                        fmt = "m4a"
+                    if fmt and file_path.suffix.lower() in AUDIO_EXTENSIONS:
+                        file_path = self.library.readaloud_audio_for_format(file_path, fmt)
                     self._send_range_file(file_path, cache="no-cache")
                     return
                 raise ApiError(404, "接口不存在")

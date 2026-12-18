@@ -1075,6 +1075,15 @@
   const WIDTH_MIN = 560;
   const WIDTH_MAX = 2400;
   const SUPPORT_TTS = ('speechSynthesis' in window) && ('SpeechSynthesisUtterance' in window);
+  /* Safari / iPadOS 的 WebKit 对 Ogg Opus 支持不可靠（canPlayType 仍返回 probably）：
+     本地语料是 Opus 时，向书库请求同一段音频的 M4A 兼容版本。 */
+  const UA_TEXT = navigator.userAgent || '';
+  const IS_IOS_DEVICE = /iPad|iPhone|iPod/.test(UA_TEXT) ||
+    ((navigator.platform || '') === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1);
+  const IS_APPLE_SAFARI = IS_IOS_DEVICE ||
+    (/Macintosh|Mac OS X/.test(UA_TEXT) && /Safari/i.test(UA_TEXT) &&
+      !/(Chrome|CriOS|Chromium|Edg|OPR|FxiOS|Firefox)/i.test(UA_TEXT));
+  const LOCAL_AUDIO_FORMAT = IS_APPLE_SAFARI ? 'm4a' : '';
   const NO_LOCAL_READALOUD_HINT = '没找到本地朗读数据，使用浏览器语音，如需断网流畅朗读，请下载本书的离线语音。';
   const LIVE_TTS_MAX_CHARS_FALLBACK = 4096;
   const LIVE_PREFETCH_REMAIN_MS = 60000;
@@ -2076,10 +2085,24 @@
       svc.health = null;
       svc.latency = 0;
       const why = await explainSvcError(err);
-      setSvcDot(false, '未连接 · ' + svcHostWithLocal(svc.base) + '（点击改地址）');
+      /* 书库本地语料可能还在载入：等它载完（最多 1.5 秒）再判断是否要报“服务未连接” */
+      if (tts.libraryAudioTask) {
+        await Promise.race([
+          tts.libraryAudioTask.catch(() => null),
+          new Promise(resolve => setTimeout(resolve, 1500))
+        ]);
+      }
+      const localOk = localReadaloudPlayable(state.current);
+      if (localOk) {
+        setSvcDot(false, '本地朗读可播（点击改地址）');
+        setSvcHelp('', false);
+        logGen('朗读服务未连接，但本地朗读数据可直接播放，不提示连接失败');
+      } else {
+        setSvcDot(false, '未连接 · ' + svcHostWithLocal(svc.base) + '（点击改地址）');
+        setSvcHelp(why, true);
+        if (!silent) toast('朗读服务未连接：' + why.split('\n')[0], 4200);
+      }
       updateSvcSettings();
-      setSvcHelp(why, true);
-      if (!silent) toast('朗读服务未连接：' + why.split('\n')[0], 4200);
       return false;
     } finally {
       svcConnecting = false;
@@ -3023,6 +3046,16 @@
       const count = Number(c.count) || 0;
       return idx >= first && idx < first + count;
     }) || null;
+  }
+
+  /* 当前选中音色在本章有本地朗读数据：播放不需要连接朗读服务 */
+  function localReadaloudPlayable(idx) {
+    if (!pre.local || !state.chapters.length) return false;
+    const chapter = Number.isFinite(Number(idx)) ? Number(idx) : Number(state.current);
+    if (!localChapter(chapter)) return false;
+    const wanted = String(svc.voiceId || '');
+    if (wanted && pre.local.voiceId && String(pre.local.voiceId) !== wanted) return false;
+    return true;
   }
 
   async function refreshStatus() {
@@ -4102,7 +4135,10 @@
       const c = (loc.chunks || []).find(x => x.index === chunk);
       if (!c || !c.file) return null;
       if (pre.local && pre.local.http) {
-        const q = pre.local.voiceKey ? '?voice=' + encodeURIComponent(pre.local.voiceKey) : '';
+        const params = [];
+        if (pre.local.voiceKey) params.push('voice=' + encodeURIComponent(pre.local.voiceKey));
+        if (LOCAL_AUDIO_FORMAT) params.push('format=' + encodeURIComponent(LOCAL_AUDIO_FORMAT));
+        const q = params.length ? '?' + params.join('&') : '';
         return pre.local.httpBase + '/' + encodeURIComponent(c.file) + q;
       }
       const key = idx + ':' + chunk;
@@ -4864,6 +4900,8 @@
     if (!state.sentences.length) return;
     idx = Math.max(0, Math.min(state.sentences.length - 1, idx));
     openTtsBar();
+    /* 点句即停：设置和本地语料还要异步载入，不能让旧音频在等待期间继续读到别处 */
+    haltAll();
     /* 刚进入 / 继续阅读时书库本地语料还在载入：等它载完再决定用哪个音色，避免误走浏览器语音 */
     const audioTask = tts.libraryAudioTask;
     if (audioTask) { try { await audioTask; } catch (e) {} }
@@ -6503,6 +6541,55 @@
     return String(s || '').replace(/[\s“”‘’"'「」『』（）()【】《》〈〉\[\]{}，,。.！!？?；;：:…—\-]/g, '');
   }
 
+  /* 朗读语料里的数字常被 TTS 规范化成中文数字（第三 / 四.二十一），
+     和正文章节里的阿拉伯数字（第3 / 4.21）只是写法不同，比对前统一成阿拉伯数字 */
+  function chineseNumberToArabic(run) {
+    const digits = { '零': 0, '〇': 0, '一': 1, '二': 2, '两': 2, '三': 3,
+      '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9 };
+    const units = { '十': 10, '百': 100, '千': 1000 };
+    let total = 0, section = 0, number = 0;
+    for (const ch of String(run || '')) {
+      if (Object.prototype.hasOwnProperty.call(digits, ch)) {
+        number = digits[ch];
+      } else if (ch === '万' || ch === '亿') {
+        const unit = ch === '万' ? 10000 : 100000000;
+        section += number;
+        if (!section) section = 1;
+        total += section * unit;
+        section = 0;
+        number = 0;
+      } else if (units[ch]) {
+        if (!number) number = 1;
+        section += number * units[ch];
+        number = 0;
+      }
+    }
+    return total + section + number;
+  }
+
+  function normChapterText(s) {
+    return normLocalText(String(s || '').replace(
+      /[零〇一二两三四五六七八九十百千万亿]+/g,
+      run => String(chineseNumberToArabic(run))
+    ));
+  }
+
+  /* index.json 的 sample 只是首段文本的前 200 字；首句超过 200 字时它是前缀，
+     不能按完整字符串严格相等来判定“首句不一致” */
+  function sampleMatchesFirstSentence(sample, first) {
+    const raw = String(sample || '');
+    if (!raw) return true;
+    const a = normChapterText(raw);
+    const b = normChapterText(first);
+    if (!a || !b) return true;
+    if (a === b) return true;
+    const shortLen = Math.min(a.length, b.length);
+    if (Array.from(raw).length >= 200 || shortLen >= 12) {
+      if (b.startsWith(a) || a.startsWith(b)) return true;
+    }
+    return false;
+  }
+
   async function importFromNovelDir() {
     if (!window.showDirectoryPicker) {
       toast('当前浏览器不支持选择目录（需要 Edge/Chrome 桌面版）');
@@ -6560,7 +6647,7 @@
       for (const [idx, ch] of chapters) {
         if (!ch.sample) continue;
         const first = chapterSentences(state.chapters[idx])[0] || '';
-        if (first && normLocalText(ch.sample) !== normLocalText(first)) mismatched.push(idx);
+        if (first && !sampleMatchesFirstSentence(ch.sample, first)) mismatched.push(idx);
       }
       if (mismatched.length) {
         logGen('注意：' + mismatched.length + ' 章的本地音频首句与当前小说不一致（章节号可能对不上）');
@@ -6743,6 +6830,10 @@
       active = corpora.find(c => c.chapters.has(state.current)) || corpora[0];
     }
     setActiveLocalCorpus(active || null);
+    if (!svc.online && localReadaloudPlayable(state.current)) {
+      setSvcDot(false, '本地朗读可播（点击改地址）');
+      setSvcHelp('', false);
+    }
 
     const info = corpora.map(c =>
       (c.voiceName || c.voiceId || c.key) + '（' + c.chapters.size + ' 章）'
@@ -6752,7 +6843,7 @@
       for (const [idx, ch] of pre.local.chapters) {
         if (!ch.sample) continue;
         const first = chapterSentences(state.chapters[idx])[0] || '';
-        if (first && normLocalText(ch.sample) !== normLocalText(first)) mismatch++;
+        if (first && !sampleMatchesFirstSentence(ch.sample, first)) mismatch++;
       }
     }
     updatePregenUI(true);
@@ -8048,7 +8139,6 @@
 
     const idx = Number(span.dataset.s);
     if (!Number.isFinite(idx)) return;
-    if (tts.playing && !tts.paused && tts.idx === idx) return;
 
     playFrom(idx);
   });
@@ -8572,9 +8662,13 @@
     }
   }
 
-  checkService(false).then(ok => {
+  /* 启动探测不弹“服务未连接”：本地有可播语料时用户不需要看到远程服务失败 */
+  checkService(true).then(async ok => {
     if (!ok) {
-      setModeLine('服务未连接：可用浏览器语音');
+      const audioTask = tts.libraryAudioTask;
+      if (audioTask) { try { await audioTask; } catch (e) {} }
+      if (localReadaloudPlayable(state.current)) setModeLine('本地朗读数据可播放');
+      else setModeLine('服务未连接：可用浏览器语音');
       return;
     }
     if (!state.chapters.length && !bootBookOpening) {

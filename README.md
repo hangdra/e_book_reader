@@ -276,6 +276,11 @@ e_book/
    书签按 id 合并，删除才调用 DELETE。
 6. **朗读数据直读**：登记的 `audio_dir` 有 `index.json`（或分段 JSON）时，阅读器直接通过
    `/api/library/books/<id>/readaloud/...` 播放，不需要连接朗读服务。
+   Safari / iPadOS 无法可靠播放旧语料的 Ogg Opus（`canPlayType` 仍会返回 `probably`），
+   阅读器会自动在本地音频 URL 上带 `format=m4a`；书库按需用 ffmpeg 转成 M4A 后缓存在
+   `data/.cache/readaloud-audio/`，不修改原语料和 manifest。旧页面还没刷新时，书库也会按
+   User-Agent 兜底返回 M4A。Chrome / Edge / Firefox 仍播放原格式；
+   本机没有 ffmpeg 时会回退浏览器语音。
 7. **多音色切换**：下拉列出本地全部音色（标注章数与本章是否有数据），选中即切换对应语料目录。
    「AI 音色（预生成）」分组只显示当前朗读服务可选、或本地已有语料的音色；其它朗读服务记住的历史音色不再混入。
    本章没有该音色数据时不混播其它音色：自动选择的本地音色改用浏览器语音；手动选择的 AI 音色会先检查并下载服务端语料，
@@ -323,7 +328,7 @@ e_book/
 | 书籍文件 | `GET .../books/<id>/text`、`GET .../books/<id>/file`、`POST .../books/<id>/open`、`POST .../books/<id>/consolidate` |
 | 上传 / 扫描 | `POST /api/library/upload?filename=x.txt`、`POST /api/library/scan`、`POST /api/library/scan/import` |
 | 内容指纹 | `GET .../books/<id>/identity?refresh=1` |
-| 朗读数据（本地） | `GET .../books/<id>/readaloud/voices`、`GET .../readaloud/index.json?voice=<key>`、`GET .../readaloud/<file>?voice=<key>`、`POST .../readaloud/delete` |
+| 朗读数据（本地） | `GET .../books/<id>/readaloud/voices`、`GET .../readaloud/index.json?voice=<key>`、`GET .../readaloud/<file>?voice=<key>`（Safari 可带 `&format=m4a` 按需转码）、`POST .../readaloud/delete` |
 | 按 md5 关联 / 下载合成 | `GET .../books/<id>/readaloud/corpora?service_id=…&refresh=1`、`POST .../readaloud/voices/sync` |
 | 旧同步接口 | `GET .../readaloud/sync/preview`、`POST .../readaloud/sync`、`GET .../sync/status`、`POST .../sync/cancel`、`POST .../sync/pause`、`POST .../sync/resume` |
 | 压缩 | `GET .../readaloud/compact/preview?format=opus`、`POST .../readaloud/compact` |
