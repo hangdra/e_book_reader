@@ -186,6 +186,15 @@
     background: rgba(140,170,220,.20);
     box-shadow: 0 0 0 1px rgba(140,170,220,.10);
   }
+  .part{
+    transition: background .18s, box-shadow .18s;
+    border-radius:3px;
+    cursor:pointer;
+  }
+  .part:hover:not(.hl){
+    background: rgba(140,170,220,.20);
+    box-shadow: 0 0 0 1px rgba(140,170,220,.10);
+  }
   html[data-theme="night"] .sent:hover:not(.hl),
   html[data-theme="gray"]  .sent:hover:not(.hl){
     background: rgba(140,180,230,.16);
@@ -207,6 +216,23 @@
   }
   html[data-theme="night"] .sent.hl:hover,
   html[data-theme="gray"] .sent.hl:hover{
+    background: rgba(140,180,230,.34);
+  }
+  /* 引擎片段级高亮：文本仍来自原句，高亮只覆盖当前对白/旁白片段 */
+  .part.hl{
+    background: rgba(255,190,50,.34);
+    box-shadow: 0 0 0 2px rgba(255,190,50,.22);
+  }
+  .part.hl:hover{
+    background: rgba(255,190,50,.42);
+  }
+  html[data-theme="night"] .part.hl,
+  html[data-theme="gray"] .part.hl{
+    background: rgba(140,180,230,.26);
+    box-shadow: 0 0 0 2px rgba(140,180,230,.18);
+  }
+  html[data-theme="night"] .part.hl:hover,
+  html[data-theme="gray"] .part.hl:hover{
     background: rgba(140,180,230,.34);
   }
 
@@ -1250,6 +1276,7 @@
     awaiting: false,       // 文件模式在等下一块生成
     noSwitchUntil: 0,      // 文件播放失败后一段时间内不要切回文件
     fileSegPos: -1,        // 文件模式：当前正在播放的 segment 在 manifest.segments 中的下标
+    part: -1,              // 文件模式：当前片段在句子内的 part_index（-1 表示整句/无片段信息）
     pauseWait: null,       // 文件模式句末停顿等待：{ until, timer, expired, next }
     pauseRaf: 0,
     pauseInterval: 0
@@ -1310,25 +1337,10 @@
       : d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
   }
 
-  /* cyrb53：稳定、短、够用（书 ID 只需在本机不撞） */
-  function cyrb53(str, seed) {
-    let h1 = 0xdeadbeef ^ (seed || 0);
-    let h2 = 0x41c6ce57 ^ (seed || 0);
-    for (let i = 0; i < str.length; i++) {
-      const ch = str.charCodeAt(i);
-      h1 = Math.imul(h1 ^ ch, 2654435761);
-      h2 = Math.imul(h2 ^ ch, 1597334677);
-    }
-    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
-    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-    return 4294967296 * (2097151 & h2) + (h1 >>> 0);
-  }
-
+  /* book_id = bk_ + 整书内容 md5（与 bookid.py / 朗读服务一致） */
   function bookIdFor(name, chapters) {
-    let chars = 0;
-    for (const ch of chapters) chars += (ch.text || '').length;
-    const first = chapters.length ? (chapters[0].title || '') : '';
-    return 'bk_' + cyrb53(name + '|' + chapters.length + '|' + chars + '|' + first, 0x9e3779b9).toString(16);
+    const texts = (chapters || []).map(ch => chapterSentences(ch).join('\n'));
+    return 'bk_' + SentenceSplitter.md5Hex(texts.join('\n\n'));
   }
 
   let toastTimer = null;
@@ -1496,34 +1508,130 @@
   const NUM = '0-9零一二三四五六七八九十百千万两〇';
   const VOLUME_RE  = new RegExp('^(第[' + NUM + ']{1,12}[卷集部篇]|[上中下序终]卷)([^\\n]{0,30})$');
   const CHAPTER_RE = new RegExp('^(第[' + NUM + ']{1,12}[章节回话幕]|序章|楔子|引子|前言|序言|后记|尾声|终章|番外|正文)([^\\n]{0,30})$');
+  /* 行首缩进（与 trim 使用同一套空白字符，保证与 bookid.py 逐字节一致） */
+  const INDENT_RE = /^[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/;
+  /* 缩进结构里顶格标题行的长度上限；更长的顶格行是漏了缩进的正文 */
+  const MAX_HEADING_CHARS = 60;
+  function isIndentedLine(raw) {
+    return raw.length > 0 && INDENT_RE.test(raw);
+  }
 
   function parseBook(text) {
     const lines = text.split(/\r\n|\r|\n/);
     const blocks = [];
     let cur = null;
 
+    /* 判断是否采用“正文缩进、标题顶格”的结构：
+       只有缩进正文占全书字符量足够多时才启用；否则继续按“第x卷 / 第x章”识别，
+       避免把顶格排版的普通段落误当成章节标题。 */
+    let indentedLines = 0;
+    let indentedChars = 0;
+    let unindentedLines = 0;
+    let unindentedChars = 0;
+    let longUnindented = 0;
     for (let i = 0; i < lines.length; i++) {
       const raw = lines[i];
       const t = raw.trim();
-      if (t && t.length <= 40) {
-        const norm = t.replace(/\s+/g, ' ');
-        if (VOLUME_RE.test(norm)) {
-          cur = { type: 'vol', title: norm, lines: [] };
-          blocks.push(cur);
-          continue;
-        }
-        if (CHAPTER_RE.test(norm)) {
-          cur = { type: 'chap', title: norm, lines: [] };
-          blocks.push(cur);
-          continue;
-        }
+      if (!t) continue;
+      if (isIndentedLine(raw)) {
+        indentedLines++;
+        indentedChars += t.length;
+      } else {
+        unindentedLines++;
+        unindentedChars += t.length;
+        if (t.length > 60) longUnindented++;
       }
-      if (!cur) { cur = { type: 'chap', title: '', lines: [] }; blocks.push(cur); }
-      cur.lines.push(raw);
+    }
+    const useIndent = indentedLines > 0 && (
+      indentedChars * 2 >= unindentedChars ||
+      (longUnindented === 0 && indentedLines * 2 >= unindentedLines)
+    );
+
+    if (useIndent) {
+      for (let i = 0; i < lines.length; i++) {
+        const raw = lines[i];
+        const t = raw.trim();
+        if (!t) {
+          if (cur) cur.lines.push(raw);
+          continue;
+        }
+        const indented = isIndentedLine(raw);
+        const norm = t.replace(/\s+/g, ' ');
+        if (indented) {
+          /* 默认的“第x卷 / 第x章”标题即使被缩进也仍按标题识别 */
+          if (t.length <= 40 && (VOLUME_RE.test(norm) || CHAPTER_RE.test(norm))) {
+            cur = {
+              type: VOLUME_RE.test(norm) ? 'vol' : 'chap',
+              title: norm,
+              lines: []
+            };
+            blocks.push(cur);
+            continue;
+          }
+          if (!cur) {
+            cur = { type: 'chap', title: '', lines: [] };
+            blocks.push(cur);
+          }
+          cur.lines.push(raw);
+          continue;
+        }
+        if (t.length > MAX_HEADING_CHARS) {
+          /* 顶格但明显是正文长句（排版漏了缩进）：归入当前章正文 */
+          if (!cur) {
+            cur = { type: 'chap', title: '', lines: [] };
+            blocks.push(cur);
+          }
+          cur.lines.push(raw);
+          continue;
+        }
+        /* 连续顶格的若干行是一组标题：最后一行是章，前面的行是卷；
+           只有一行时就是章。标题一律保留原文（第x卷 / 第x章 仍按原规则识别）。 */
+        let end = i;
+        while (end + 1 < lines.length) {
+          const next = lines[end + 1];
+          if (
+            !next.trim() ||
+            isIndentedLine(next) ||
+            next.trim().length > MAX_HEADING_CHARS
+          ) break;
+          end++;
+        }
+        for (let j = i; j <= end; j++) {
+          const head = lines[j].trim().replace(/\s+/g, ' ');
+          let type = 'chap';
+          if (VOLUME_RE.test(head)) type = 'vol';
+          else if (CHAPTER_RE.test(head)) type = 'chap';
+          else if (j < end) type = 'vol';
+          cur = { type: type, title: head, lines: [] };
+          blocks.push(cur);
+        }
+        i = end;
+      }
+    } else {
+      for (let i = 0; i < lines.length; i++) {
+        const raw = lines[i];
+        const t = raw.trim();
+        if (t && t.length <= 40) {
+          const norm = t.replace(/\s+/g, ' ');
+          if (VOLUME_RE.test(norm)) {
+            cur = { type: 'vol', title: norm, lines: [] };
+            blocks.push(cur);
+            continue;
+          }
+          if (CHAPTER_RE.test(norm)) {
+            cur = { type: 'chap', title: norm, lines: [] };
+            blocks.push(cur);
+            continue;
+          }
+        }
+        if (!cur) { cur = { type: 'chap', title: '', lines: [] }; blocks.push(cur); }
+        cur.lines.push(raw);
+      }
     }
 
     const chapters = [];
     const volumes = [];
+    const dropEmpty = useIndent;
 
     for (let i = 0; i < blocks.length; i++) {
       const b = blocks[i];
@@ -1541,9 +1649,11 @@
           vol.count++;
         }
       } else {
+        const body = b.lines.join('\n');
+        if (dropEmpty && !body.trim()) continue;
         chapters.push({
           title: b.title || (chapters.length === 0 ? '正文' : '卷首'),
-          text: b.lines.join('\n'),
+          text: body,
           vol: volumes.length ? volumes.length - 1 : -1
         });
         if (volumes.length) volumes[volumes.length - 1].count++;
@@ -1601,6 +1711,7 @@
   function clearHighlight() {
     if (lastHl) { lastHl.classList.remove('hl'); lastHl = null; }
     content.querySelectorAll('.sent.hl').forEach(el => el.classList.remove('hl'));
+    content.querySelectorAll('.part.hl').forEach(el => el.classList.remove('hl'));
   }
 
   function ensureVisible(el) {
@@ -1612,8 +1723,23 @@
   }
 
   function highlightSentence(idx) {
-    if (lastHl) lastHl.classList.remove('hl');
+    clearHighlight();
     const el = content.querySelector('.sent[data-s="' + idx + '"]');
+    if (el) { el.classList.add('hl'); lastHl = el; ensureVisible(el); }
+    else lastHl = null;
+  }
+
+  /* 按引擎片段高亮：data-p 对应 manifest 的 part_index；没有片段信息时回退整句 */
+  function highlightPart(idx, partIdx) {
+    clearHighlight();
+    let el = null;
+    const p = Number.isFinite(Number(partIdx)) ? String(Number(partIdx)) : '';
+    if (p !== '') {
+      el = content.querySelector(
+        '.part[data-s="' + idx + '"][data-p="' + p + '"]'
+      );
+    }
+    if (!el) el = content.querySelector('.sent[data-s="' + idx + '"]');
     if (el) { el.classList.add('hl'); lastHl = el; ensureVisible(el); }
     else lastHl = null;
   }
@@ -1634,6 +1760,7 @@
     tts.retries = 0;
     tts.awaiting = false;
     tts.idx = 0;
+    tts.part = -1;
     clearHighlight();
     clearHoverTracking();
 
@@ -1682,7 +1809,9 @@
     updatePlayBtn();
     updatePregenUI(true);
     syncChapterVoice(index);
-    refreshCurrentChunks();
+    Promise.resolve(refreshCurrentChunks())
+      .then(() => decorateChapterParts(index))
+      .catch(() => {});
 
     scheduleSave();
 
@@ -3955,6 +4084,7 @@
     tts.chapter = chapter;
     tts.chunk = -1;
     tts.fileSegPos = -1;
+    tts.part = -1;
     tts.idx = idx;
     tts.awaiting = false;
     tts.liveReady = false;
@@ -4126,7 +4256,112 @@
       manifest = null;
     }
     if (manifest) pre.manifests.set(key, manifest);
+    if (manifest && idx === state.current) {
+      try { applyManifestParts(idx, manifest); } catch (e) {}
+    }
     return manifest;
+  }
+
+  /* 把某块 manifest 的引擎片段渲染成句子内部的 .part 子节点。
+     原句仍保存在 .sent 里，片段文本取自 raw_text（没有时退回 text），
+     这样高亮可以精确覆盖当前对白/旁白片段，同时保持原句文本不变。 */
+  function buildPartSpansHtml(sentenceIdx, sentenceText, parts) {
+    if (!parts || !parts.length) return null;
+    const spans = [];
+    const exact = parts.map(p => String(p.text || '')).join('') === sentenceText;
+    if (exact) {
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i];
+        const text = String(part.text || '');
+        if (!text) continue;
+        spans.push(
+          '<span class="part" data-s="' + sentenceIdx + '" data-p="' +
+          Number(part.part_index != null ? part.part_index : i) + '">' +
+          esc(text) + '</span>'
+        );
+      }
+      return spans.join('');
+    }
+    // 归一化文本可能和原句有细微空白差异：按顺序定位原句中的片段，
+    // 非空白间隙保留为普通文本；对不上就放弃片段切分（回退整句高亮）。
+    let cursor = 0;
+    let html = '';
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      const text = String(part.text || '');
+      if (!text) continue;
+      const pos = sentenceText.indexOf(text, cursor);
+      if (pos < 0) return null;
+      if (pos > cursor) {
+        const gap = sentenceText.slice(cursor, pos);
+        if (gap.trim()) return null;
+        html += esc(gap);
+      }
+      html +=
+        '<span class="part" data-s="' + sentenceIdx + '" data-p="' +
+        Number(part.part_index != null ? part.part_index : i) + '">' +
+        esc(text) + '</span>';
+      cursor = pos + text.length;
+    }
+    const rest = sentenceText.slice(cursor);
+    if (rest.trim()) return null;
+    html += esc(rest);
+    return html || null;
+  }
+
+  function applyManifestParts(chapter, manifest) {
+    if (chapter !== state.current || !manifest || !Array.isArray(manifest.segments)) return;
+    const version = Number(manifest.segment_version || 1);
+    const grouped = new Map();
+    for (const seg of manifest.segments) {
+      if (!seg || typeof seg !== 'object') continue;
+      const hasPartInfo = version >= 2 || seg.part_index != null || seg.part_count != null;
+      if (!hasPartInfo) continue;
+      const sentenceIdx = Number(seg.index);
+      if (!Number.isInteger(sentenceIdx) || sentenceIdx < 0 || !state.sentences[sentenceIdx]) continue;
+      if (!grouped.has(sentenceIdx)) grouped.set(sentenceIdx, []);
+      grouped.get(sentenceIdx).push(seg);
+    }
+    grouped.forEach((segs, sentenceIdx) => {
+      const sentenceText = String(state.sentences[sentenceIdx].text || '');
+      const parts = segs
+        .map((seg, i) => ({
+          text: String(
+            seg.raw_text != null
+              ? seg.raw_text
+              : (segs.length === 1 ? sentenceText : (seg.text || ''))
+          ),
+          n_text: String(seg.n_text != null ? seg.n_text : (seg.text || '')),
+          start_ms: Number(seg.start_ms) || 0,
+          duration_ms: Number(seg.duration_ms) || 0,
+          part_index: seg.part_index != null ? Number(seg.part_index) : i,
+          kind: seg.kind || ''
+        }))
+        .sort((a, b) => a.part_index - b.part_index);
+      const html = buildPartSpansHtml(sentenceIdx, sentenceText, parts);
+      if (!html) return;
+      const el = content.querySelector('.sent[data-s="' + sentenceIdx + '"]');
+      if (!el) return;
+      el.innerHTML = html;
+      state.sentences[sentenceIdx].parts = parts;
+    });
+  }
+
+  /* 章节打开后后台预取本章各块的 manifest，让用户点任意片段前 DOM 已切好 */
+  async function decorateChapterParts(chapter) {
+    if (chapter !== state.current) return;
+    let entry = localEntry(chapter) || pre.chapters.get(chapter);
+    if (!entry) {
+      try { entry = await ensureChapterChunks(chapter); } catch (e) { entry = null; }
+    }
+    if (!entry || !Array.isArray(entry.chunks)) return;
+    for (const chunk of entry.chunks) {
+      if (chapter !== state.current) return;
+      if (!chunk || !chunk.ready) continue;
+      let manifest = null;
+      try { manifest = await loadChunkManifest(chapter, chunk.index); } catch (e) { manifest = null; }
+      if (manifest && chapter === state.current) applyManifestParts(chapter, manifest);
+    }
   }
 
   async function chunkUrl(idx, chunk) {
@@ -4302,6 +4537,10 @@
   /* ---------- 文件模式句末停顿：新语料音频不含句末静音，由阅读器按设置插入 ---------- */
   function fileSegmentPause(seg, manifest) {
     if (!manifest || manifest.pause_in_audio !== false || !seg) return 0;
+    if (seg.part_count != null &&
+        Number(seg.part_index != null ? seg.part_index : 0) < Number(seg.part_count) - 1) {
+      return 0;   // 同句内部片段间不插句末停顿（内含 60ms 片段间隔在 duration_ms 里）
+    }
     if (PauseKit && PauseKit.isOverridden(seg.text || '', pauseCfg.overrides)) {
       return PauseKit.pauseMs(seg.text || '', pauseCfg.pauses);
     }
@@ -4380,7 +4619,8 @@
         tts.fileSegPos = nextPos;
         const nextIdx = Number(next.index);
         if (Number.isFinite(nextIdx)) tts.idx = nextIdx;
-        highlightSentence(tts.idx);
+        tts.part = next.part_index != null ? Number(next.part_index) : -1;
+        highlightPart(tts.idx, tts.part);
         updateTtsProgress();
         try {
           player.currentTime = Math.max(0, Number(next.start_ms) || 0) / 1000;
@@ -4421,7 +4661,7 @@
     }
   }
 
-  async function startFilePlayback(idx) {
+  async function startFilePlayback(idx, partIdx) {
     const my = tts.session;
     const chapter = state.current;
     clearCorpusWaitPrompt();
@@ -4456,13 +4696,19 @@
     if (my !== tts.session) return;
     if (!url) { startLive(idx); return; }
 
-    const seg = manifest && manifest.segments
-      ? manifest.segments.find(s => s.index === idx) || manifest.segments[0]
-      : null;
-    const start = seg ? Math.max(0, seg.start_ms / 1000) : 0;
-    tts.fileSegPos = seg && manifest && manifest.segments
-      ? Math.max(0, manifest.segments.indexOf(seg))
-      : 0;
+    const segs = (manifest && manifest.segments) || [];
+    const wantedPart = Number.isFinite(Number(partIdx)) && partIdx !== null && partIdx !== undefined
+      ? Number(partIdx) : -1;
+    let seg = null;
+    if (wantedPart >= 0) {
+      seg = segs.find(s => Number(s.index) === idx &&
+        Number(s.part_index != null ? s.part_index : 0) === wantedPart) || null;
+    }
+    if (!seg) seg = segs.find(s => Number(s.index) === idx) || segs[0] || null;
+    const start = seg ? Math.max(0, Number(seg.start_ms) / 1000) : 0;
+    tts.fileSegPos = seg ? Math.max(0, segs.indexOf(seg)) : 0;
+    tts.part = seg && seg.part_index != null ? Number(seg.part_index) : -1;
+    if (seg) highlightPart(Number(seg.index), tts.part);
 
     player.src = url;
     player.playbackRate = tts.rate;
@@ -4777,9 +5023,11 @@
     }
     if (!seg) seg = segs[0];
     if (!seg) return;
-    if (seg.index !== tts.idx) {
-      tts.idx = seg.index;
-      highlightSentence(seg.index);
+    const partIdx = seg.part_index != null ? Number(seg.part_index) : -1;
+    if (seg.index !== tts.idx || partIdx !== tts.part) {
+      tts.idx = Number(seg.index);
+      tts.part = partIdx;
+      highlightPart(tts.idx, tts.part);
     }
     const total = state.sentences.length || 1;
     const dur = Math.max(1, seg.duration_ms);
@@ -4896,9 +5144,11 @@
     }
   }
 
-  async function playFrom(idx) {
+  async function playFrom(idx, partIdx) {
     if (!state.sentences.length) return;
     idx = Math.max(0, Math.min(state.sentences.length - 1, idx));
+    const part = Number.isFinite(Number(partIdx)) && partIdx !== null && partIdx !== undefined
+      ? Number(partIdx) : -1;
     openTtsBar();
     /* 点句即停：设置和本地语料还要异步载入，不能让旧音频在等待期间继续读到别处 */
     haltAll();
@@ -4912,11 +5162,13 @@
     tts.playing = true;
     tts.paused = false;
     tts.idx = idx;
+    tts.part = part;
     const my = ++tts.session;
 
     updatePlayBtn();
     updateTtsProgress();
-    highlightSentence(idx);
+    if (part >= 0) highlightPart(idx, part);
+    else highlightSentence(idx);
     beginReadingSession(idx);
     tts.awaitingCorpus = false;
 
@@ -4929,7 +5181,7 @@
 
     /* 1. 当前音色本地有这一句所在块：直接播本地 */
     if (localChunkAt(idx, voiceId)) {
-      await startFilePlayback(idx);
+      await startFilePlayback(idx, part);
       if (my !== tts.session) return;
       afterPlaybackStarted(idx).catch(() => {});
       return;
@@ -4941,7 +5193,7 @@
         await downloadVoiceChapterIfAvailable(voiceId, state.current, my);
         if (my !== tts.session) return;
         if (localChunkAt(idx, voiceId)) {
-          await startFilePlayback(idx);
+          await startFilePlayback(idx, part);
           if (my !== tts.session) return;
           afterPlaybackStarted(idx).catch(() => {});
           return;
@@ -4953,7 +5205,7 @@
       if (my !== tts.session) return;
       const chunk = chunkForSentence(entry, idx);
       if (chunk) {
-        await startFilePlayback(idx);
+        await startFilePlayback(idx, part);
         if (my !== tts.session) return;
         afterPlaybackStarted(idx).catch(() => {});
         return;
@@ -4969,7 +5221,7 @@
       if (my !== tts.session) return;
       const chunk = chunkForSentence(entry, idx);
       if (chunk) {
-        await startFilePlayback(idx);
+        await startFilePlayback(idx, part);
         if (my !== tts.session) return;
         afterPlaybackStarted(idx).catch(() => {});
         return;
@@ -8134,13 +8386,16 @@
     const sel = window.getSelection();
     if (sel && sel.toString().trim().length > 0) return;
 
-    const span = e.target && e.target.closest ? e.target.closest('.sent') : null;
+    const partSpan = e.target && e.target.closest ? e.target.closest('.part') : null;
+    const span = partSpan || (e.target && e.target.closest ? e.target.closest('.sent') : null);
     if (!span || !content.contains(span)) return;
 
     const idx = Number(span.dataset.s);
     if (!Number.isFinite(idx)) return;
 
-    playFrom(idx);
+    const partIdx = partSpan && partSpan.dataset.p !== undefined && partSpan.dataset.p !== ''
+      ? Number(partSpan.dataset.p) : -1;
+    playFrom(idx, partIdx);
   });
 
   /* =========================================================

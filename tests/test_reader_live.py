@@ -52,7 +52,7 @@ class ReaderLiveTests(unittest.TestCase):
 
     def test_click_play_stops_old_audio_before_async_setup(self) -> None:
         html = (ROOT / "ds2V2.html").read_text(encoding="utf-8")
-        start = html.index("async function playFrom(idx)")
+        start = html.index("async function playFrom(idx, partIdx)")
         end = html.index("function afterPlaybackStarted", start)
         body = html[start:end]
         self.assertIn("点句即停", body)
@@ -65,7 +65,8 @@ class ReaderLiveTests(unittest.TestCase):
         start = html.index("  content.addEventListener('click'")
         end = html.index("$('#btnOpen')", start)
         body = html[start:end]
-        self.assertIn("playFrom(idx);", body)
+        self.assertIn("playFrom(idx, partIdx);", body)
+        self.assertIn("closest('.part')", body)
         self.assertNotIn("tts.idx === idx", body)
 
     def test_inline_reader_script_parses(self) -> None:

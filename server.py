@@ -1528,7 +1528,11 @@ class Library:
         return payload
 
     def book_content_identity(self, book: dict, refresh: bool = False) -> dict:
-        return self._load_content(book, refresh=refresh)["summary"]
+        summary = dict(self._load_content(book, refresh=refresh)["summary"])
+        token = str(summary.get("book_md5") or "")
+        if token:
+            summary["book_id_candidate"] = bookid.book_id_from_md5(token)
+        return summary
 
     @staticmethod
     def _cached_identity(book: dict) -> dict:
@@ -1538,7 +1542,11 @@ class Library:
             and int(content.get("md5_version") or 1) != bookid.MD5_VERSION
         ):
             return {}
-        return dict(content) if content.get("book_md5") else {}
+        out = dict(content) if content.get("book_md5") else {}
+        token = str(out.get("book_md5") or "")
+        if token:
+            out["book_id_candidate"] = bookid.book_id_from_md5(token)
+        return out
 
     def _identity_from_corpus(self, book: dict) -> dict:
         """电子书文件不在时，从本地朗读语料（index.json）里恢复内容指纹。"""
@@ -1585,7 +1593,7 @@ class Library:
                 "chapter_count": len(chapters),
                 "sentences": 0,
                 "chars": 0,
-                "book_id_candidate": "",
+                "book_id_candidate": bookid.book_id_from_md5(book_md5),
                 "source": "corpus",
                 "cached": True,
                 "stale": True,

@@ -634,10 +634,12 @@
   /* Toast */
   .toast{
     position:fixed; left:50%; bottom:26px; transform:translate(-50%,14px);
+    inset:auto auto 26px 50%; top:auto; right:auto; margin:0;
     max-width:min(560px, calc(100vw - 32px)); padding:10px 16px; border-radius:11px;
     background:#2f2a22; color:#f6f1e7; font-size:12.5px; line-height:1.5;
     box-shadow:0 12px 34px rgba(0,0,0,.3); opacity:0; pointer-events:none;
     transition:opacity .18s, transform .18s; z-index:100; white-space:pre-wrap;
+    border:none; overflow:visible;
   }
   @media (prefers-color-scheme: dark){ .toast{ background:#e8e2d6; color:#25211b; } }
   .toast.show{ opacity:1; transform:translate(-50%,0); }
@@ -1134,7 +1136,7 @@
   </div>
 </dialog>
 
-<div class="toast" id="toast"></div>
+<div class="toast" id="toast" popover="manual"></div>
 <input type="file" id="uploadInput" accept=".txt,.text,.md,text/plain" hidden multiple>
 
 <script src="/pause-settings.js"></script>
@@ -1300,9 +1302,20 @@
     const el = $('#toast');
     el.textContent = msg;
     el.classList.toggle('err', !!isErr);
+    // 提示框需要显示在已打开的 <dialog>（top layer）之上，否则会被遮罩模糊。
+    try {
+      if (el.matches(':popover-open')) el.hidePopover();
+      el.showPopover();
+    } catch (_) {}
     el.classList.add('show');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.remove('show'), isErr ? 5200 : 3000);
+    toastTimer = setTimeout(() => {
+      el.classList.remove('show');
+      setTimeout(() => {
+        if (el.classList.contains('show')) return;
+        try { if (el.matches(':popover-open')) el.hidePopover(); } catch (_) {}
+      }, 220);
+    }, isErr ? 5200 : 3000);
   }
 
   async function api(path, options) {

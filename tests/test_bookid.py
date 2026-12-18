@@ -128,6 +128,72 @@ class ParseBookTests(unittest.TestCase):
         self.assertEqual(parsed["chapters"][0]["title"], "第一章 甲")
         self.assertEqual(bookid.chapter_sentences(parsed["chapters"][0]), ["他来了。"])
 
+    def test_indented_paragraphs_define_volume_and_chapter(self) -> None:
+        text = (
+            "第一部\n"
+            "序言（节选）\n"
+            "\n"
+            "    这些文字本来应该叫历史的，可笔者能依靠的，只有自己的记忆了。\n"
+            "    写出来缺乏历史的严谨。\n"
+            "\n"
+            "第二部\n"
+            "后记\n"
+            "\n"
+            "    另一段正文。\n"
+        )
+        parsed = bookid.parse_book(text)
+        self.assertEqual([vol["title"] for vol in parsed["volumes"]], ["第一部", "第二部"])
+        self.assertEqual([ch["title"] for ch in parsed["chapters"]], ["序言（节选）", "后记"])
+        self.assertEqual([ch["vol"] for ch in parsed["chapters"]], [0, 1])
+        self.assertEqual(
+            bookid.chapter_sentences(parsed["chapters"][0]),
+            [
+                "这些文字本来应该叫历史的，可笔者能依靠的，只有自己的记忆了。",
+                "写出来缺乏历史的严谨。",
+            ],
+        )
+
+    def test_indented_single_heading_is_chapter(self) -> None:
+        text = "开场白\n\n    第一段。\n    第二段。\n"
+        parsed = bookid.parse_book(text)
+        self.assertEqual([ch["title"] for ch in parsed["chapters"]], ["开场白"])
+        self.assertEqual(parsed["volumes"], [])
+
+    def test_indented_short_excerpt_keeps_original_titles(self) -> None:
+        # 短摘录里缩进正文比标题短，也应该识别“连续顶格 = 卷 + 章”。
+        text = "卷一 起\n序言\n\n    短。\n"
+        parsed = bookid.parse_book(text)
+        self.assertEqual([vol["title"] for vol in parsed["volumes"]], ["卷一 起"])
+        self.assertEqual([ch["title"] for ch in parsed["chapters"]], ["序言"])
+
+    def test_mostly_unindented_text_keeps_regex_structure(self) -> None:
+        # 正文大多顶格：不能把普通段落当章节标题，继续用“第x章”规则。
+        text = (
+            "第一章 甲\n"
+            "    一句缩进的开头。\n"
+            + "普通段落很长" * 80
+            + "。\n"
+            "第二章 乙\n普通正文。\n"
+        )
+        parsed = bookid.parse_book(text)
+        self.assertEqual([ch["title"] for ch in parsed["chapters"]], ["第一章 甲", "第二章 乙"])
+
+    def test_indented_structure_keeps_long_unindented_line_as_body(self) -> None:
+        long_line = "这是一行没有缩进的长正文" + "字" * 60 + "。"
+        text = (
+            "第一章 甲\n"
+            + "    " + "正文" * 80 + "。\n"
+            + long_line + "\n"
+            + "    " + "后续" * 20 + "。\n"
+            + "《全书完》\n"
+            + "\n"
+            + "    后记：收尾\n"
+            + "    结尾正文。\n"
+        )
+        parsed = bookid.parse_book(text)
+        self.assertEqual([ch["title"] for ch in parsed["chapters"]], ["第一章 甲", "后记：收尾"])
+        self.assertIn(long_line, parsed["chapters"][0]["text"])
+
 
 class DecodeTests(unittest.TestCase):
     def test_utf8_bom(self) -> None:
@@ -146,13 +212,19 @@ class DecodeTests(unittest.TestCase):
 
 class BookIdTests(unittest.TestCase):
     def test_known_vector_from_reader(self) -> None:
-        """这个值来自阅读器 cyrb53 bookIdFor 的实际输出（JS 对拍固定向量）。"""
+        """book_id = bk_ + 整书内容 md5（与阅读器 JS 对拍固定向量）。"""
         text = (
             "第一卷 起\n第一章 开端\n他抬头看天，风很大。远处……有人喊了一声！\n"
             "“走吧。”他说。\n第二章 承接\n没有标点的一行\n"
         )
         result = bookid.book_identity_for(text, "测试书")
-        self.assertEqual(result["book_id"], "bk_5ab9856413a36")
+        self.assertEqual(result["book_id"], "bk_62f72b72a79b7dcdfddce1e7844a4808")
+        self.assertEqual(
+            result["book_id"], "bk_" + result["summary"]["book_md5"]
+        )
+        # 书名不参与 book_id，改名得到同一个 ID
+        renamed = bookid.book_identity_for(text, "另一个书名")
+        self.assertEqual(renamed["book_id"], result["book_id"])
         # 分句规则升级到 R1–R7 后，章节 / 书本 md5 随之更新
         self.assertEqual(result["summary"]["book_md5"], "62f72b72a79b7dcdfddce1e7844a4808")
         self.assertEqual(result["summary"]["text_md5"], "87fb54e620277f9a66a9e34e8b40f339")
@@ -192,6 +264,25 @@ class JsParityTests(unittest.TestCase):
         (
             "chapter-tail",
             "番外 一\n第一段。\n第二段……未完\n",
+        ),
+        (
+            "indented-volume-chapter",
+            "第一部\n序言（节选）\n\n"
+            "    这些文字本来应该叫历史的，可笔者能依靠的，只有自己的记忆了。\n"
+            "    写出来缺乏历史的严谨。\n"
+            "第二部\n后记\n\n    另一段正文。\n",
+        ),
+        ("indented-single-chapter", "开场白\n\n    第一段。\n    第二段。\n"),
+        (
+            "indented-long-unindented-body",
+            "第一章 甲\n"
+            + "    " + "正文" * 80 + "。\n"
+            + "这是一行没有缩进的长正文" + "字" * 60 + "。\n"
+            + "    " + "后续" * 20 + "。\n"
+            + "《全书完》\n"
+            + "\n"
+            + "    后记：收尾\n"
+            + "    结尾正文。\n",
         ),
     ]
 

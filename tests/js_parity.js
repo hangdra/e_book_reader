@@ -32,7 +32,6 @@ const source = [
   grab('function splitSentences(text) {', 'function tailChar'),
   grab('function tailChar(text) {', '/* 一整章的句子'),
   grab('function chapterSentences(ch) {', '/* ========================================================='),
-  grab('function cyrb53(str, seed) {', 'function bookIdFor'),
   grab('function bookIdFor(name, chapters) {', 'let toastTimer'),
   'return {parseBook, splitSentences, chapterSentences, bookIdFor, decodeBuffer, scoreText};',
 ].join('\n');

@@ -184,8 +184,9 @@ e_book/
 | 源文件 | `file_md5` | `md5(文件原始字节)` |
 
 `bookid.py` 的分章 / 分句 / 解码是阅读器 `ds2V2.html` 同名 JS 函数的逐行移植，`tests/js_parity.js` 会拿真实 HTML 做对拍。
+分章除识别“第x卷 / 第x章”外，还支持“正文段落行首缩进、标题顶格”的结构：顶格单行是章，连续两行顶格则前一行是卷、后一行是章，标题保留原文。缩进结构下，顶格但超过 60 字符的长行按漏了缩进的正文处理；缩进行若命中默认卷 / 章正则仍作为标题；没有非空正文的章块（如“全书完”占位行）不生成章节。
 分句规则由 `web/sentence-splitter.js` 提供（R1–R7，浏览器与 Node 共用），阅读器、`bookid.py` 与朗读服务后端使用同一套规则。
-`book_id` 复刻阅读器的 `cyrb53`（`bk_<hash>`）。句子缓存另有基于“缓存规范化 + MD5”的 L1 键
+`book_id = bk_ + book_md5`（整书正文按章节句子拼接后的 md5），与阅读器、朗读服务使用同一公式；书名不参与计算，正文变化时 `book_id` 与 `book_md5` 同步变化。历史 cyrb53 ID 仍保留为兼容别名。句子缓存另有基于“缓存规范化 + MD5”的 L1 键
 （`bookid.cache_sentence_md5` / JS `SentenceSplitter.sentenceCacheMd5`），只用于新缓存匹配，不改写上面的内容指纹。
 
 指纹缓存在 `library.json` 的 `books[].content`（按文件 `size + mtime` 失效重算）；
@@ -194,7 +195,7 @@ e_book/
 电子书文件暂时不可访问时，会退回 `library.json` 缓存，再不行从本地朗读语料的 `index.json` 恢复 md5。
 
 > 分句规则与朗读服务 `segment.SENT_END` 一致：只在 `。！？!?…‥；;.` 切句，逗号 / 顿号 / 冒号属于句内停顿。
-> 阅读器句子序号、manifest 的 `segments[].index` 与分块 `first/count` 是同一套编号。指纹版本为 `md5_version=2`，旧缓存自动重算，旧 `.readaloud` 语料仍可读取。
+> 阅读器句子序号、manifest 的 `segments[].index` 与分块 `first/count` 是同一套编号。指纹版本为 `md5_version=3`，旧缓存自动重算，旧 `.readaloud` 语料仍可读取。
 
 ---
 
