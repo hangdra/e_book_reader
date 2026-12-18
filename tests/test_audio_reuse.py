@@ -151,6 +151,100 @@ class AudioReuseTests(unittest.TestCase):
             old_dir.resolve(),
         )
 
+    def test_same_name_book_gets_its_own_audio_dir(self) -> None:
+        first = self.library.add_book({
+            "name": "重名",
+            "book_path": str(self.book_file),
+        })["book"]
+        other_file = self.tmp / "book2.txt"
+        other_file.write_text(
+            "第一章 甲\n这是另一版内容。\n第二章 乙\n城门缓缓关上。\n",
+            encoding="utf-8",
+        )
+        second = self.library.add_book({
+            "name": "重名",
+            "book_path": str(other_file),
+        })["book"]
+        self.assertNotEqual(first["audio_dir_abs"], second["audio_dir_abs"])
+        self.assertFalse(Path(second["audio_dir_abs"]).exists())
+        # 显式把两本书指到同一个目录时必须拒绝，避免互相覆盖。
+        third_file = self.tmp / "book3.txt"
+        third_file.write_text("第一章 丙\n又是另一版。\n", encoding="utf-8")
+        with self.assertRaises(server.ApiError) as ctx:
+            self.library.add_book({
+                "name": "第三本",
+                "book_path": str(third_file),
+                "audio_dir": first["audio_dir"],
+            })
+        self.assertEqual(ctx.exception.status, 409)
+
+    def test_detach_shared_audio_dir_moves_only_current_book(self) -> None:
+        first = self.library.add_book({
+            "name": "甲书",
+            "book_path": str(self.book_file),
+        })["book"]
+        other_file = self.tmp / "book2.txt"
+        other_file.write_text(
+            "第一章 甲\n这是另一版内容。\n第二章 乙\n城门缓缓关上。\n",
+            encoding="utf-8",
+        )
+        second = self.library.add_book({
+            "name": "乙书",
+            "book_path": str(other_file),
+        })["book"]
+        # 模拟历史遗留：两条记录指向同一个朗读目录。
+        doc = json.loads(self.library.books_file.read_text(encoding="utf-8"))
+        for row in doc["books"]:
+            if row.get("id") == second["id"]:
+                row["audio_dir"] = first["audio_dir"]
+        self.library.books_file.write_text(
+            json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        identity, _ = self.library.identity_for_book(
+            self.library.get_book_raw(second["id"])
+        )
+        note = self.library._detach_shared_audio_dir(
+            second["id"], str(identity.get("book_md5") or "")
+        )
+        self.assertTrue(note)
+        self.assertEqual(
+            self.library.get_book_raw(first["id"])["audio_dir"],
+            first["audio_dir"],
+        )
+        moved = self.library.get_book_raw(second["id"])["audio_dir"]
+        self.assertNotEqual(moved, first["audio_dir"])
+        self.assertFalse(self.library.resolve_user_path(moved).exists())
+
+    def test_detach_shared_audio_dir_keeps_same_content_sharing(self) -> None:
+        first = self.library.add_book({
+            "name": "甲书",
+            "book_path": str(self.book_file),
+        })["book"]
+        other_file = self.tmp / "same.txt"
+        other_file.write_text(self.book_file.read_text(encoding="utf-8"), encoding="utf-8")
+        second = self.library.add_book({
+            "name": "乙书",
+            "book_path": str(other_file),
+        })["book"]
+        doc = json.loads(self.library.books_file.read_text(encoding="utf-8"))
+        for row in doc["books"]:
+            if row.get("id") == second["id"]:
+                row["audio_dir"] = first["audio_dir"]
+        self.library.books_file.write_text(
+            json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        identity, _ = self.library.identity_for_book(
+            self.library.get_book_raw(second["id"])
+        )
+        note = self.library._detach_shared_audio_dir(
+            second["id"], str(identity.get("book_md5") or "")
+        )
+        self.assertEqual(note, "")
+        self.assertEqual(
+            self.library.get_book_raw(second["id"])["audio_dir"],
+            first["audio_dir"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

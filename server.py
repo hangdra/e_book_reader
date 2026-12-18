@@ -634,6 +634,82 @@ class Library:
             base = "readaloud"
         return f"{base}/{safe_filename(name)}.readaloud"
 
+    def _unique_audio_dir(self, name: str, used_paths: set[str], *,
+                          avoid_existing: bool = False) -> str:
+        """给新书/被拆分的书生成一个没有被别的记录占用的朗读目录。"""
+        raw = self.default_audio_dir(name)
+
+        def free(value: str) -> bool:
+            resolved = self.resolve_user_path(value)
+            if resolved is None:
+                return False
+            if str(resolved) in used_paths:
+                return False
+            if avoid_existing and resolved.exists():
+                return False
+            return True
+
+        if free(raw):
+            return raw
+        if raw.endswith(".readaloud"):
+            stem, ext = raw[:-len(".readaloud")], ".readaloud"
+        else:
+            stem, ext = raw, ""
+        for index in range(2, 10000):
+            candidate = f"{stem}-{index}{ext}"
+            if free(candidate):
+                return candidate
+        raise ApiError(500, "找不到可用的朗读数据目录名")
+
+    def _detach_shared_audio_dir(self, book_id: str, book_md5: str = "") -> str:
+        """同一朗读目录被不同内容的书共用时，把当前书分到新的空目录。
+
+        只改当前书的 *audio_dir*，不移动/删除任何音频文件；原目录留给其它书。
+        """
+        with self.lock:
+            doc = read_json_file(self.books_file, {"version": 1, "books": []})
+            books = [row for row in doc.get("books") or [] if isinstance(row, dict)]
+            target = next(
+                (row for row in books if str(row.get("id") or "") == str(book_id)),
+                None,
+            )
+            if target is None:
+                return ""
+            audio = self.resolve_audio(target)
+            if audio is None:
+                return ""
+            key = str(audio)
+            shared = [
+                row for row in books
+                if row is not target
+                and str(self.resolve_audio(row) or "") == key
+            ]
+            if not shared:
+                return ""
+            different = False
+            for row in shared:
+                other_md5 = str((self._cached_identity(row) or {}).get("book_md5") or "")
+                if not book_md5 or not other_md5 or other_md5 != book_md5:
+                    different = True
+                    break
+            if not different:
+                return ""
+            used = {
+                str(self.resolve_audio(row) or "")
+                for row in books if row is not target
+            }
+            new_raw = self._unique_audio_dir(
+                str(target.get("name") or "book"), used, avoid_existing=True
+            )
+            new_abs = self.resolve_user_path(new_raw)
+            target["audio_dir"] = self.store_path(new_abs) if new_abs else new_raw
+            target["updated_at"] = now_iso()
+            write_json_file(self.books_file, doc)
+            return (
+                "朗读数据目录与其他书籍共用，已自动改用"
+                f"「{target['audio_dir']}」"
+            )
+
     def resolve_audio(self, book: dict) -> Path | None:
         return self.resolve_user_path(book.get("audio_dir"))
 
@@ -791,12 +867,25 @@ class Library:
         roots: list[Path] = [self.dir]
         if book_file and book_file.parent and book_file.parent != self.dir:
             roots.append(book_file.parent)
+        other_audio_dirs: set[str] = set()
+        try:
+            doc = read_json_file(self.books_file, {"version": 1, "books": []})
+            for row in doc.get("books") or []:
+                if not isinstance(row, dict) or str(row.get("id")) == str(book.get("id")):
+                    continue
+                path = self.resolve_audio(row)
+                if path:
+                    other_audio_dirs.add(str(path))
+        except Exception:  # noqa: BLE001
+            other_audio_dirs = set()
         candidates: list[tuple[int, int, Path]] = []
         for root_index, root in enumerate(roots):
             # 数据目录可以多级，电子书旁边的 .readaloud 只看直接子目录，避免扫整台机器
             max_depth = 4 if root_index == 0 else 1
             for directory in self._iter_readaloud_dirs([root], max_depth=max_depth):
                 if current and directory == current:
+                    continue
+                if str(directory.resolve()) in other_audio_dirs:
                     continue
                 fps = self._read_corpus_fingerprints(directory)
                 score = self._corpus_match_score(fps, content)
@@ -1705,9 +1794,32 @@ class Library:
                         f"这本书已经在书库里：{existing.get('name') or raw_path}",
                         {"book": self._book_public(existing, {})},
                     )
+            explicit_audio = bool(audio_raw)
             if not audio_raw:
                 audio_raw = self.default_audio_dir(name)
             audio_abs = self.resolve_user_path(audio_raw)
+            used_audio = {
+                str(self.resolve_user_path(row.get("audio_dir")) or "")
+                for row in books
+                if isinstance(row, dict) and self.resolve_user_path(row.get("audio_dir"))
+            }
+            if audio_abs and str(audio_abs) in used_audio:
+                owner = next(
+                    (
+                        row for row in books
+                        if isinstance(row, dict)
+                        and str(self.resolve_user_path(row.get("audio_dir")) or "") == str(audio_abs)
+                    ),
+                    None,
+                )
+                if explicit_audio:
+                    raise ApiError(
+                        409,
+                        f"朗读数据目录已被《{(owner or {}).get('name') or '另一本书'}》使用，"
+                        "请换一个目录",
+                    )
+                audio_raw = self._unique_audio_dir(name, used_audio)
+                audio_abs = self.resolve_user_path(audio_raw)
             created = now_iso()
             entry = {
                 "id": new_id("bk"),
@@ -1843,9 +1955,36 @@ class Library:
                 target["book_path"] = self.store_path(book_abs) if book_abs else raw_path
             if "audio_dir" in payload:
                 audio_raw = clean_text(payload.get("audio_dir"), 2000)
+                explicit_audio = bool(audio_raw)
                 if not audio_raw:
                     audio_raw = self.default_audio_dir(str(target.get("name") or "book"))
                 audio_abs = self.resolve_user_path(audio_raw)
+                other_audio = {
+                    str(self.resolve_user_path(row.get("audio_dir")) or "")
+                    for row in books
+                    if row is not target and isinstance(row, dict)
+                    and self.resolve_user_path(row.get("audio_dir"))
+                }
+                if audio_abs and str(audio_abs) in other_audio:
+                    if explicit_audio:
+                        owner = next(
+                            (
+                                row for row in books
+                                if row is not target and isinstance(row, dict)
+                                and str(self.resolve_user_path(row.get("audio_dir")) or "")
+                                == str(audio_abs)
+                            ),
+                            None,
+                        )
+                        raise ApiError(
+                            409,
+                            f"朗读数据目录已被《{(owner or {}).get('name') or '另一本书'}》使用，"
+                            "请换一个目录",
+                        )
+                    audio_raw = self._unique_audio_dir(
+                        str(target.get("name") or "book"), other_audio
+                    )
+                    audio_abs = self.resolve_user_path(audio_raw)
                 target["audio_dir"] = self.store_path(audio_abs) if audio_abs else audio_raw
             if "note" in payload:
                 target["note"] = clean_text(payload.get("note"), 2000)
@@ -5420,6 +5559,12 @@ class Library:
     def start_readaloud_sync(self, book_id: str, payload: dict) -> dict:
         """创建后台同步任务。mode=missing 补缺；mode=resync 删除后重下。"""
         book = self.get_book_raw(book_id)
+        identity_hint, _identity_note = self.identity_for_book(book)
+        detach_note = self._detach_shared_audio_dir(
+            book_id, str(identity_hint.get("book_md5") or "")
+        )
+        if detach_note:
+            book = self.get_book_raw(book_id)
         mode = "resync" if str(payload.get("mode") or "").lower() == "resync" else "missing"
         service_id = clean_text(payload.get("service_id"), 120)
         remote_book_id = clean_text(payload.get("remote_book_id"), 120)
@@ -5499,7 +5644,10 @@ class Library:
             "message": "准备同步…",
             "current": None,
             "errors": [],
-            "warnings": list(preview.get("warnings") or []),
+            "warnings": (
+                list(preview.get("warnings") or [])
+                + ([detach_note] if detach_note else [])
+            ),
             "created_at": now,
             "updated_at": now,
             "started_at": now,
@@ -5880,7 +6028,10 @@ class Library:
                 if (remote_chunk is None
                         or as_int(remote_chunk.get("first"), -1) != as_int(chunk.get("first"), -2)
                         or as_int(remote_chunk.get("count"), -1) != as_int(chunk.get("count"), -2)):
-                    raise ApiError(409, "本地章节分块与服务端不一致，请使用「重新同步」")
+                    raise ApiError(
+                        409,
+                        "本地章节分块与服务端不一致，请先删除这一章再重新下载",
+                    )
                 existing_by_index[chunk_index] = chunk
         elif mode == "resync":
             self._delete_local_chapter(audio, chapter_index, existing)
@@ -6004,6 +6155,17 @@ class Library:
                 voice_name=str(job.get("voice_name") or ""),
             )
             chapter_map = self._index_chapter_map(index)
+            mode = str(job.get("mode") or "missing")
+            identity, _ = self.identity_for_book(book)
+            index_book_md5 = str(index.get("book_md5") or "").strip().lower()
+            current_book_md5 = str(identity.get("book_md5") or "").strip().lower()
+            if (mode != "resync" and index_book_md5 and current_book_md5
+                    and index_book_md5 != current_book_md5):
+                raise ApiError(
+                    409,
+                    "这个朗读数据目录属于另一本书或旧版本（内容 md5 不一致），"
+                    "请更换朗读数据目录，或先删除本地数据再重新下载",
+                )
             for item in job["chapters"]:
                 if not self._job_wait_while_paused(job_id):
                     status = "cancelled"
@@ -6021,7 +6183,7 @@ class Library:
                 try:
                     result = self._sync_one_chapter(
                         job_id, book, base, remote_id, audio, index, chapter_map,
-                        chapter_index, title, str(job.get("mode") or "missing"),
+                        chapter_index, title, mode,
                         voice_id=str(job.get("voice_id") or ""),
                         voice_name=str(job.get("voice_name") or ""),
                         voice_key=voice_key,
@@ -6228,6 +6390,12 @@ class Library:
         `detail.needs_synth` 列出需要合成的音色/章节；管理页弹确认后带 `confirm_synth=true` 重试。
         """
         book = self.get_book_raw(book_id)
+        identity_hint, _identity_note = self.identity_for_book(book)
+        detach_note = self._detach_shared_audio_dir(
+            book_id, str(identity_hint.get("book_md5") or "")
+        )
+        if detach_note:
+            book = self.get_book_raw(book_id)
         mode = "resync" if str(payload.get("mode") or "").lower() == "resync" else "missing"
         download_only = bool(payload.get("download_only"))
         service_id = clean_text(payload.get("service_id"), 120)
@@ -6289,6 +6457,7 @@ class Library:
         plans: list[dict] = []
         confirm_needed: list[dict] = []
         seen_voice_ids: set[str] = set()
+        resync_mode = mode == "resync"
         for item in raw_voices:
             if not isinstance(item, dict):
                 continue
@@ -6360,7 +6529,7 @@ class Library:
                     )
                 chunks_done = as_int(cell.get("chunks_done"), 0) if cell else 0
                 chunks_total = as_int(cell.get("chunks_total"), 0) if cell else 0
-                if chunks_total > 0 and local_chunks >= chunks_total:
+                if not resync_mode and chunks_total > 0 and local_chunks >= chunks_total:
                     # 本地已经拿齐这一章；即使服务端只合成了部分，也不用再合成/下载。
                     continue
                 remote_complete = bool(
@@ -6369,8 +6538,12 @@ class Library:
                     and chunks_done > 0
                     and self._remote_cell_complete(cell)
                 )
+                expected_chunks = (
+                    chunks_done if resync_mode
+                    else max(0, chunks_done - local_chunks)
+                )
                 if remote_complete:
-                    if local_chunks >= chunks_done:
+                    if not resync_mode and local_chunks >= chunks_done:
                         # 本地已经包含服务端当前的全部已合成块。
                         continue
                     tasks.append(
@@ -6387,12 +6560,13 @@ class Library:
                             "md5": md5,
                             "chunks_done": chunks_done,
                             "chunks_total": chunks_total,
-                            "expected_chunks": max(0, chunks_done - local_chunks),
+                            "expected_chunks": expected_chunks,
                         }
                     )
-                elif download_only:
-                    # 仅下载模式：服务端已有一部分音频也照样下载，但没有数据的章节不合成。
-                    if cell and cell_remote_index >= 0 and chunks_done > local_chunks:
+                elif download_only or resync_mode:
+                    # 仅下载 / 重新同步：服务端已有一部分音频也照样下载，但不合成缺失章节。
+                    if (cell and cell_remote_index >= 0
+                            and chunks_done > (0 if resync_mode else local_chunks)):
                         tasks.append(
                             {
                                 "index": chapter_index,
@@ -6407,7 +6581,7 @@ class Library:
                                 "md5": md5,
                                 "chunks_done": chunks_done,
                                 "chunks_total": chunks_total,
-                                "expected_chunks": max(0, chunks_done - local_chunks),
+                                "expected_chunks": expected_chunks,
                             }
                         )
                 else:
@@ -6512,7 +6686,10 @@ class Library:
             "message": "准备同步…",
             "current": None,
             "errors": [],
-            "warnings": list(corpora.get("warnings") or []),
+            "warnings": (
+                list(corpora.get("warnings") or [])
+                + ([detach_note] if detach_note else [])
+            ),
             "synth": {},
             "created_at": now,
             "updated_at": now,
@@ -7219,6 +7396,15 @@ class Library:
         voice_state["dir_abs"] = str(audio)
         chapter_map = self._index_chapter_map(index)
         mode = str(job.get("mode") or "missing")
+        index_book_md5 = str(index.get("book_md5") or "").strip().lower()
+        current_book_md5 = str(identity.get("book_md5") or "").strip().lower()
+        if (mode != "resync" and index_book_md5 and current_book_md5
+                and index_book_md5 != current_book_md5):
+            raise ApiError(
+                409,
+                "这个朗读数据目录属于另一本书或旧版本（内容 md5 不一致），"
+                "请更换朗读数据目录，或先删除本地数据再重新下载",
+            )
         remaining = list(tasks)
         try:
             for task in tasks:
@@ -7811,6 +7997,7 @@ class Library:
             audio_abs = sibling if sibling.is_dir() else None
             if audio_abs is None and str(sibling) in audio_set:
                 audio_abs = audio_set[str(sibling)]
+            audio_auto = audio_abs is None
             if audio_abs is not None:
                 audio_raw = self.store_path(audio_abs)
             else:
@@ -7826,6 +8013,7 @@ class Library:
                 "book_path_abs": str(book_abs),
                 "audio_dir": audio_raw,
                 "audio_dir_abs": str(audio_abs) if audio_abs else "",
+                "audio_auto": audio_auto,
                 "book_exists": book_abs.is_file(),
                 "audio_exists": bool(audio_abs and audio_abs.is_dir()),
                 "audio_has_data": bool(audio_abs and (audio_abs / "index.json").is_file()),
@@ -7841,10 +8029,14 @@ class Library:
             if not isinstance(item, dict):
                 continue
             try:
+                audio_dir = item.get("audio_dir") or item.get("audio_dir_abs")
+                if item.get("audio_auto"):
+                    # 扫描时没有同名 .readaloud 目录：交给 add_book 生成不冲突的默认目录。
+                    audio_dir = ""
                 result = self.add_book({
                     "name": item.get("name"),
                     "book_path": item.get("book_path") or item.get("book_path_abs"),
-                    "audio_dir": item.get("audio_dir") or item.get("audio_dir_abs"),
+                    "audio_dir": audio_dir,
                 })
                 added.append(result["book"])
             except ApiError as exc:

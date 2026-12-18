@@ -440,6 +440,77 @@ class VoicesPipelineTests(unittest.TestCase):
         self.assertEqual([task["index"] for task in plan["tasks"]], [1])
         self.assertEqual(plan["total"], 1)
 
+    def test_resync_mode_redownloads_chapters_even_if_locally_complete(self) -> None:
+        identity = {
+            "book_md5": "book-md5",
+            "chapters": [
+                {"index": 0, "md5": "m0", "title": "第一章"},
+                {"index": 1, "md5": "m1", "title": "第二章"},
+            ],
+        }
+        corpora = {
+            "remote": {"available": True, "book_id": "remote-book", "name": "书"},
+            "identity": identity,
+            "service": {"id": "svc", "name": "服务"},
+            "warnings": [],
+            "chapters": [
+                {
+                    "index": 0,
+                    "md5": "m0",
+                    "title": "第一章",
+                    "remote": {"matched": True, "remote_index": 0},
+                    "local": [{"key": "legacy", "voice_id": "v1", "chunks": 2}],
+                    "voices": [{
+                        "variant_id": "var", "voice_id": "v1",
+                        "chunks_done": 2, "chunks_total": 2,
+                        "ready": True,
+                    }],
+                },
+                {
+                    "index": 1,
+                    "md5": "m1",
+                    "title": "第二章",
+                    "remote": {"matched": True, "remote_index": 1},
+                    "local": [{"key": "legacy", "voice_id": "v1", "chunks": 2}],
+                    "voices": [{
+                        "variant_id": "var", "voice_id": "v1",
+                        "chunks_done": 1, "chunks_total": 2,
+                        "ready": False,
+                    }],
+                },
+            ],
+            "voices": [{
+                "variant_id": "var", "voice_id": "v1", "voice_name": "音色一",
+                "downloadable_chapters": 2, "chunks_done": 3,
+                "updated_at": "2026-01-01T00:00:00+08:00",
+            }],
+            "available_voices": [{"voice_id": "v1", "name": "音色一"}],
+            "local": {"voices": [{"key": "legacy", "voice_id": "v1"}]},
+        }
+        self.library.get_book_raw = lambda book_id: {"id": book_id, "name": "书"}
+        self.library.readaloud_corpora = lambda book_id, service_id="", refresh=False: corpora
+
+        class FakeThread:
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def start(self) -> None:
+                pass
+
+        with mock.patch.object(server.threading, "Thread", FakeThread):
+            result = self.library.start_voices_sync("book-1", {
+                "service_id": "svc",
+                "mode": "resync",
+                "voices": [{"voice_id": "v1", "chapters": [0, 1]}],
+            })
+        plan = result["job"]["voices"][0]
+        self.assertEqual([task["index"] for task in plan["tasks"]], [0, 1])
+        self.assertEqual(
+            [task["expected_chunks"] for task in plan["tasks"]], [2, 1]
+        )
+        self.assertFalse(plan["needs_synth"])
+        self.assertEqual(plan["synth_chapters"], [])
+
     def test_partial_remote_chapter_is_scheduled_for_synth(self) -> None:
         identity = {
             "book_md5": "book-md5",
