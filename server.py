@@ -2805,8 +2805,7 @@ class Library:
             "paused": False,
         }
         with self.sync_guard:
-            active = self.sync_jobs.get(self.sync_active_id) if self.sync_active_id else None
-            if active and active.get("status") == "running":
+            if self._running_sync_jobs_locked():
                 raise ApiError(409, "已有朗读数据任务在运行，请等待它完成")
             self.sync_active_id = job["id"]
             self.sync_jobs[job["id"]] = job
@@ -4906,9 +4905,63 @@ class Library:
             payload["error"] = "服务端这本书还没有生成朗读数据"
         return payload
 
+    @staticmethod
+    def _job_needs_synth(job: dict) -> bool:
+        """这个任务是否需要在朗读服务端合成新语料。"""
+        if not isinstance(job, dict):
+            return False
+        if "needs_synth" in job:
+            return bool(job.get("needs_synth"))
+        for state in job.get("voices") or []:
+            if isinstance(state, dict) and state.get("synth_chapters"):
+                return True
+        return False
+
+    def _running_sync_jobs_locked(self) -> list[dict]:
+        rows: list[dict] = []
+        for job_id in self.sync_job_ids:
+            job = self.sync_jobs.get(job_id)
+            if isinstance(job, dict) and job.get("status") == "running":
+                rows.append(job)
+        return rows
+
+    def _running_synth_job_locked(self) -> dict | None:
+        for job in self._running_sync_jobs_locked():
+            if job.get("kind") == "voices" and self._job_needs_synth(job):
+                return job
+        return None
+
+    def _queued_sync_jobs_locked(self) -> list[dict]:
+        rows: list[dict] = []
+        for job_id in self.sync_job_ids:
+            job = self.sync_jobs.get(job_id)
+            if isinstance(job, dict) and job.get("status") == "queued":
+                rows.append(job)
+        return rows
+
+    @staticmethod
+    def _job_queue_summary(job: dict) -> dict:
+        return {
+            "id": str(job.get("id") or ""),
+            "book_id": str(job.get("book_id") or ""),
+            "book_name": str(job.get("book_name") or ""),
+            "kind": str(job.get("kind") or ""),
+            "status": str(job.get("status") or ""),
+            "created_at": job.get("created_at"),
+        }
+
     def _job_public(self, job: dict) -> dict:
         with self.sync_guard:
             out = copy.deepcopy(job)
+            if out.get("status") == "queued":
+                queued = self._queued_sync_jobs_locked()
+                ids = [str(row.get("id") or "") for row in queued]
+                job_id = str(out.get("id") or "")
+                out["queue_position"] = (ids.index(job_id) + 1) if job_id in ids else 0
+                out["queue_total"] = len(queued)
+                out["queue"] = [
+                    self._job_queue_summary(row) for row in queued
+                ]
         total = max(1, as_int(out.get("total"), 0))
         if out.get("kind") == "voices":
             units = min(float(total), float(out.get("done_units") or 0.0))
@@ -5077,6 +5130,49 @@ class Library:
             if len(errors) > 100:
                 del errors[:-100]
 
+    def _promote_next_queued_sync_job(self) -> None:
+        """当前合成任务结束后，按提交顺序启动下一个排队的合成任务。"""
+        job_id = ""
+        with self.sync_guard:
+            if self._running_synth_job_locked() is not None:
+                return
+            for queued in self._queued_sync_jobs_locked():
+                if queued.get("kind") != "voices":
+                    continue
+                job_id = str(queued.get("id") or "")
+                if not job_id:
+                    continue
+                now = now_iso()
+                queued["status"] = "running"
+                queued["message"] = "准备同步…"
+                queued["started_at"] = now
+                queued["updated_at"] = now
+                queued["queue_position"] = 0
+                self.sync_active_id = job_id
+                break
+        if not job_id:
+            return
+        thread = threading.Thread(
+            target=self._run_voices_sync,
+            args=(job_id,),
+            name=f"voices-sync-{job_id}",
+            daemon=True,
+        )
+        try:
+            thread.start()
+        except Exception as exc:  # noqa: BLE001
+            LOG.exception("启动排队的朗读数据同步任务失败")
+            with self.sync_guard:
+                failed = self.sync_jobs.get(job_id)
+                if failed is not None:
+                    failed["status"] = "error"
+                    failed["message"] = f"启动失败：{exc}"
+                    failed["finished_at"] = now_iso()
+                    failed["updated_at"] = failed["finished_at"]
+                if self.sync_active_id == job_id:
+                    self.sync_active_id = None
+            self._promote_next_queued_sync_job()
+
     def start_readaloud_sync(self, book_id: str, payload: dict) -> dict:
         """创建后台同步任务。mode=missing 补缺；mode=resync 删除后重下。"""
         book = self.get_book_raw(book_id)
@@ -5169,8 +5265,7 @@ class Library:
             "paused": False,
         }
         with self.sync_guard:
-            active = self.sync_jobs.get(self.sync_active_id) if self.sync_active_id else None
-            if active and active.get("status") == "running":
+            if self._running_sync_jobs_locked():
                 raise ApiError(409, "已有朗读数据同步任务在运行，请等待它完成")
             self.sync_active_id = job["id"]
             self.sync_jobs[job["id"]] = job
@@ -5215,12 +5310,17 @@ class Library:
             return {"job": self._job_public(job)}
 
     def get_active_sync_job(self) -> dict:
-        """当前正在跑的同步/合成任务（页面刷新后恢复卡片进度用）。"""
+        """当前正在跑 / 排队中的同步任务（页面刷新后恢复卡片与下载列表用）。"""
         with self.sync_guard:
-            job = self.sync_jobs.get(self.sync_active_id) if self.sync_active_id else None
-            if job is None or job.get("status") != "running":
-                return {"job": None}
-            return {"job": self._job_public(job)}
+            running = self._running_sync_jobs_locked()
+            queued = self._queued_sync_jobs_locked()
+            jobs = running + queued
+            primary = running[0] if running else (queued[0] if queued else None)
+            return {
+                "job": self._job_public(primary) if primary else None,
+                "jobs": [self._job_public(job) for job in jobs],
+                "queue": [self._job_public(job) for job in queued],
+            }
 
     def cancel_readaloud_sync(self, book_id: str, job_id: str = "") -> dict:
         resolved_id = ""
@@ -5236,6 +5336,14 @@ class Library:
                     job = candidate
             if job is None:
                 raise ApiError(404, "没有正在运行的同步任务")
+            if job.get("status") == "queued":
+                now = now_iso()
+                job["status"] = "cancelled"
+                job["message"] = "已取消（排队中取消）"
+                job["finished_at"] = now
+                job["updated_at"] = now
+                job["current"] = None
+                return {"ok": True, "job": self._job_public(job)}
             if job.get("status") != "running":
                 return {"ok": False, "job": self._job_public(job)}
             job["cancel_requested"] = True
@@ -5266,6 +5374,8 @@ class Library:
                     job = candidate
             if job is None:
                 raise ApiError(404, "没有正在运行的同步任务")
+            if job.get("status") == "queued":
+                return {"ok": False, "job": self._job_public(job)}
             if job.get("status") != "running":
                 return {"ok": False, "job": self._job_public(job)}
             if job.get("pause_requested") or job.get("paused"):
@@ -5296,6 +5406,8 @@ class Library:
                     job = candidate
             if job is None:
                 raise ApiError(404, "没有正在运行的同步任务")
+            if job.get("status") == "queued":
+                return {"ok": False, "job": self._job_public(job)}
             if job.get("status") != "running":
                 return {"ok": False, "job": self._job_public(job)}
             was_paused = bool(job.get("pause_requested") or job.get("paused"))
@@ -6122,6 +6234,7 @@ class Library:
 
         service = corpora.get("service") or self._service_public(self._service_raw(service_id))
         now = now_iso()
+        needs_synth = any(plan.get("needs_synth") for plan in plans)
         job = {
             "id": new_id("sync"),
             "kind": "voices",
@@ -6150,6 +6263,7 @@ class Library:
             "skipped": 0,
             "downloaded_chunks": 0,
             "done_units": 0.0,
+            "needs_synth": needs_synth,
             "status": "running",
             "message": "准备同步…",
             "current": None,
@@ -6164,34 +6278,59 @@ class Library:
             "pause_requested": False,
             "paused": False,
         }
+        queued = False
         with self.sync_guard:
-            active = self.sync_jobs.get(self.sync_active_id) if self.sync_active_id else None
-            if active and active.get("status") == "running":
-                raise ApiError(409, "已有朗读数据同步任务在运行，请等待它完成")
-            self.sync_active_id = job["id"]
+            if needs_synth:
+                if self._running_synth_job_locked() is not None:
+                    # 合成任务一次只跑一个；后提交的需要合成的任务排队等待。
+                    queued = True
+                    job["status"] = "queued"
+                    job["message"] = "排队等待中"
+                    job["started_at"] = None
+                    job["queued_at"] = now
+                else:
+                    self.sync_active_id = job["id"]
             self.sync_jobs[job["id"]] = job
             self.sync_job_ids.append(job["id"])
             while len(self.sync_job_ids) > 30:
-                old_id = self.sync_job_ids.pop(0)
-                self.sync_jobs.pop(old_id, None)
+                removable = None
+                for old_id in self.sync_job_ids:
+                    old_job = self.sync_jobs.get(old_id)
+                    if old_job is None or old_job.get("status") not in ("running", "queued"):
+                        removable = old_id
+                        break
+                if removable is None:
+                    break
+                self.sync_job_ids.remove(removable)
+                self.sync_jobs.pop(removable, None)
+            queue_snapshot = [
+                self._job_queue_summary(row)
+                for row in self._queued_sync_jobs_locked()
+            ]
 
-        thread = threading.Thread(
-            target=self._run_voices_sync,
-            args=(job["id"],),
-            name=f"voices-sync-{job['id']}",
-            daemon=True,
-        )
-        try:
-            thread.start()
-        except Exception:
-            with self.sync_guard:
-                if self.sync_active_id == job["id"]:
-                    self.sync_active_id = None
-                self.sync_jobs.pop(job["id"], None)
-                if job["id"] in self.sync_job_ids:
-                    self.sync_job_ids.remove(job["id"])
-            raise
-        return {"job": self._job_public(job), "needs_synth": confirm_needed}
+        if not queued:
+            thread = threading.Thread(
+                target=self._run_voices_sync,
+                args=(job["id"],),
+                name=f"voices-sync-{job['id']}",
+                daemon=True,
+            )
+            try:
+                thread.start()
+            except Exception:
+                with self.sync_guard:
+                    if self.sync_active_id == job["id"]:
+                        self.sync_active_id = None
+                    self.sync_jobs.pop(job["id"], None)
+                    if job["id"] in self.sync_job_ids:
+                        self.sync_job_ids.remove(job["id"])
+                raise
+        return {
+            "job": self._job_public(job),
+            "needs_synth": confirm_needed,
+            "queued": queued,
+            "queue": queue_snapshot,
+        }
 
     def _run_voices_sync(self, job_id: str) -> None:
         with self.sync_guard:
@@ -6294,6 +6433,10 @@ class Library:
                     target["updated_at"] = target["finished_at"]
                 if self.sync_active_id == job_id:
                     self.sync_active_id = None
+            try:
+                self._promote_next_queued_sync_job()
+            except Exception:  # noqa: BLE001
+                LOG.exception("启动下一个排队的朗读数据同步任务失败")
 
     def _run_one_voice(self, job_id: str, job: dict, book: dict, base: str,
                        identity: dict, voice_state: dict) -> None:

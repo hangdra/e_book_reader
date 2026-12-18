@@ -46,6 +46,159 @@ class VoicesPipelineTests(unittest.TestCase):
         self.library.sync_active_id = job_id
         return job
 
+    def _download_only_corpora(self) -> dict:
+        return {
+            "remote": {"available": True, "book_id": "remote-book", "name": "书"},
+            "identity": {
+                "book_md5": "book-md5",
+                "chapters": [{"index": 0, "md5": "m0", "title": "第一章"}],
+            },
+            "service": {"id": "svc", "name": "服务"},
+            "warnings": [],
+            "chapters": [{
+                "index": 0,
+                "md5": "m0",
+                "title": "第一章",
+                "remote": {"matched": True, "remote_index": 0},
+                "local": [],
+                "voices": [{
+                    "variant_id": "var", "voice_id": "v1",
+                    "chunks_done": 2, "chunks_total": 2, "ready": True,
+                }],
+            }],
+            "voices": [{
+                "variant_id": "var", "voice_id": "v1", "voice_name": "音色一",
+                "downloadable_chapters": 1, "chunks_done": 2,
+                "updated_at": "2026-01-01T00:00:00+08:00",
+            }],
+            "available_voices": [{"voice_id": "v1", "name": "音色一"}],
+            "local": {"voices": []},
+        }
+
+    def _synth_corpora(self) -> dict:
+        return {
+            "remote": {"available": True, "book_id": "remote-book", "name": "书"},
+            "identity": {
+                "book_md5": "book-md5",
+                "chapters": [{"index": 0, "md5": "m0", "title": "第一章"}],
+            },
+            "service": {"id": "svc", "name": "服务"},
+            "warnings": [],
+            "chapters": [{
+                "index": 0,
+                "md5": "m0",
+                "title": "第一章",
+                "remote": {"matched": True, "remote_index": 0},
+                "local": [],
+                "voices": [],
+            }],
+            "voices": [{
+                "variant_id": "var", "voice_id": "v1", "voice_name": "音色一",
+                "downloadable_chapters": 0, "chunks_done": 0,
+                "updated_at": "2026-01-01T00:00:00+08:00",
+            }],
+            "available_voices": [{"voice_id": "v1", "name": "音色一"}],
+            "local": {"voices": []},
+        }
+
+    def test_download_only_jobs_run_concurrently(self) -> None:
+        corpora = self._download_only_corpora()
+        self.library.get_book_raw = lambda book_id: {"id": book_id, "name": "书" + book_id}
+        self.library.readaloud_corpora = lambda book_id, service_id="", refresh=False: corpora
+        started: list[tuple] = []
+
+        class FakeThread:
+            def __init__(self, *args, **kwargs) -> None:
+                started.append(tuple(kwargs.get("args") or ()))
+
+            def start(self) -> None:
+                pass
+
+        with mock.patch.object(server.threading, "Thread", FakeThread):
+            first = self.library.start_voices_sync("book-1", {
+                "service_id": "svc",
+                "download_only": True,
+                "voices": [{"voice_id": "v1", "chapters": [0]}],
+            })
+            second = self.library.start_voices_sync("book-2", {
+                "service_id": "svc",
+                "download_only": True,
+                "voices": [{"voice_id": "v1", "chapters": [0]}],
+            })
+        self.assertEqual(first["job"]["status"], "running")
+        self.assertEqual(second["job"]["status"], "running")
+        self.assertFalse(first["queued"])
+        self.assertFalse(second["queued"])
+        self.assertEqual(len(started), 2)
+        active = self.library.get_active_sync_job()
+        self.assertEqual(len(active["jobs"]), 2)
+        self.assertEqual(active["queue"], [])
+
+    def test_synth_jobs_queue_and_show_queue_list(self) -> None:
+        corpora = self._synth_corpora()
+        self.library.get_book_raw = lambda book_id: {"id": book_id, "name": "书" + book_id}
+        self.library.readaloud_corpora = lambda book_id, service_id="", refresh=False: corpora
+        started: list[tuple] = []
+
+        class FakeThread:
+            def __init__(self, *args, **kwargs) -> None:
+                started.append(tuple(kwargs.get("args") or ()))
+
+            def start(self) -> None:
+                pass
+
+        def create(book_id: str) -> dict:
+            return self.library.start_voices_sync(book_id, {
+                "service_id": "svc",
+                "confirm_synth": True,
+                "voices": [{"voice_id": "v1", "chapters": [0]}],
+            })
+
+        with mock.patch.object(server.threading, "Thread", FakeThread):
+            first = create("book-1")
+            second = create("book-2")
+            third = create("book-3")
+        self.assertEqual(first["job"]["status"], "running")
+        self.assertEqual(second["job"]["status"], "queued")
+        self.assertEqual(second["job"]["queue_position"], 1)
+        self.assertEqual(third["job"]["status"], "queued")
+        self.assertEqual(third["job"]["queue_position"], 2)
+        self.assertTrue(second["queued"])
+        self.assertEqual(
+            [row["book_name"] for row in third["queue"]],
+            ["书book-2", "书book-3"],
+        )
+        self.assertEqual(len(started), 1)
+
+        active = self.library.get_active_sync_job()
+        self.assertEqual(
+            [job["id"] for job in active["jobs"]],
+            [first["job"]["id"], second["job"]["id"], third["job"]["id"]],
+        )
+        self.assertEqual(
+            [job["id"] for job in active["queue"]],
+            [second["job"]["id"], third["job"]["id"]],
+        )
+
+        # 取消排队中的任务：立刻变成已取消，后面的任务顺位前移。
+        cancelled = self.library.cancel_readaloud_sync("book-2", second["job"]["id"])
+        self.assertTrue(cancelled["ok"])
+        self.assertEqual(cancelled["job"]["status"], "cancelled")
+        remaining = self.library.get_active_sync_job()["queue"]
+        self.assertEqual([job["id"] for job in remaining], [third["job"]["id"]])
+        self.assertEqual(remaining[0]["queue_position"], 1)
+
+        # 当前合成任务结束后，自动启动排队的下一个合成任务。
+        with self.library.sync_guard:
+            self.library.sync_jobs[first["job"]["id"]]["status"] = "done"
+            self.library.sync_active_id = None
+        with mock.patch.object(server.threading, "Thread", FakeThread):
+            self.library._promote_next_queued_sync_job()
+        self.assertEqual(
+            self.library.sync_jobs[third["job"]["id"]]["status"], "running"
+        )
+        self.assertEqual(started[-1], (third["job"]["id"],))
+
     def test_ready_synth_chapter_becomes_download_task(self) -> None:
         identity = {"chapters": [
             {"index": 0, "md5": "m0", "title": "第一章"},

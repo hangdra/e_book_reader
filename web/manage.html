@@ -529,8 +529,30 @@
   .browse-voices .voice-row .sub{ font-size:12px; gap:10px; }
   .browse-voices .voice-row .tag{ margin-top:0; padding:2px 9px; font-size:11px; }
   .browse-main .sync-chapters{ flex:1 1 auto; min-height:120px; max-height:none; }
-  #browseDialog #browseProgress{ flex:0 0 auto; max-height:120px; overflow:auto; margin-top:8px; }
-  #browseDialog #browseProgress .sync-log{ max-height:54px; }
+  #browseDialog #browseProgress{ flex:0 0 auto; max-height:170px; overflow:auto; margin-top:8px; }
+  .browse-queue-hint{ margin:2px 0 6px; font-size:11px; color:var(--accent-deep); overflow-wrap:anywhere; }
+  .browse-queue-hint:empty{ display:none; }
+  .browse-tasks{ display:flex; flex-direction:column; gap:6px; }
+  .browse-task{
+    display:flex; align-items:flex-start; gap:10px; padding:8px 10px; border-radius:9px;
+    border:1px solid var(--line); background:var(--card);
+  }
+  .browse-task.done{ opacity:.72; }
+  .browse-task .info{ min-width:0; flex:1 1 auto; }
+  .browse-task-head{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:4px; }
+  .browse-task-head strong{ font-size:12.5px; overflow-wrap:anywhere; }
+  .browse-task-head .tag{
+    padding:1px 7px; border-radius:20px; font-size:10px;
+    background:var(--bg-deep); color:var(--muted);
+  }
+  .browse-task-head .tag.ok{ background:var(--ok-soft); color:var(--ok); }
+  .browse-task-head .tag.accent{ background:var(--accent-soft); color:var(--accent-deep); }
+  .browse-task-head .tag.warn{ background:var(--danger-soft); color:var(--danger); }
+  .browse-task-head .pct{ margin-left:auto; font-size:11px; color:var(--accent-deep); font-variant-numeric:tabular-nums; }
+  .browse-task .bar{ height:5px; border-radius:4px; background:var(--bg-deep); overflow:hidden; margin-bottom:4px; }
+  .browse-task .fill{ height:100%; background:linear-gradient(90deg, var(--accent), var(--accent-deep)); border-radius:4px; transition:width .25s ease; }
+  .browse-task .sub{ display:flex; gap:6px; flex-wrap:wrap; font-size:10.5px; color:var(--muted); overflow-wrap:anywhere; }
+  .browse-task-actions{ display:flex; flex-direction:column; gap:5px; flex:0 0 auto; }
   @media (max-width: 900px){
     #browseDialog{ height:min(94vh, 900px); }
     .browse-columns{ grid-template-columns:1fr; grid-auto-rows:minmax(0, 1fr); }
@@ -1116,20 +1138,18 @@
       </section>
     </div>
     <div class="sync-progress" id="browseProgress" hidden>
-      <div class="bar"><div class="fill" id="browseProgressFill"></div></div>
       <div class="sync-progress-head">
         <div class="sync-progress-text" id="browseProgressText"></div>
         <div class="sync-progress-eta" id="browseEta"></div>
       </div>
-      <div class="sync-log" id="browseLog"></div>
+      <div class="browse-queue-hint" id="browseQueueHint"></div>
+      <div class="browse-tasks" id="browseTasks"></div>
     </div>
     <div class="form-error" id="browseError" hidden style="margin-top:10px"></div>
   </div>
   <div class="dlg-foot">
     <button type="button" class="btn" data-close>关闭</button>
     <span class="spacer"></span>
-    <button type="button" class="btn" id="btnBrowsePause" hidden title="暂停或继续合成、下载">暂停</button>
-    <button type="button" class="btn danger" id="btnBrowseCancel" hidden>取消任务</button>
     <button type="button" class="btn danger" id="btnBrowseDelete" disabled title="删除所选音色在所选章节下的本地朗读数据">删除所选</button>
     <button type="button" class="btn" id="btnBrowseDownloadOnly" disabled title="只下载服务端已经有的朗读数据，不触发合成">仅下载</button>
     <button type="button" class="btn primary" id="btnBrowseDownload" disabled>下载所选</button>
@@ -1286,6 +1306,8 @@
     sync: null,
     voices: null,
     compact: null,
+    browse: null,
+    browseTasks: { jobs: {}, timer: null },
     jobs: {},
     loading: false,
     remote: null,
@@ -1819,7 +1841,7 @@
 
   function jobProgressLine(job) {
     if (!job) return '';
-    const labels = { running: '进行中', done: '已完成', cancelled: '已取消', error: '失败' };
+    const labels = { running: '进行中', queued: '排队中', done: '已完成', cancelled: '已取消', error: '失败' };
     const parts = [];
     if (job.status === 'running') {
       if (job.paused) parts.push('已暂停');
@@ -1829,6 +1851,9 @@
       else parts.push('同步中');
     } else {
       parts.push(labels[job.status] || job.status || '');
+    }
+    if (job.status === 'queued' && Number(job.queue_position) > 0) {
+      parts.push('第 ' + Number(job.queue_position) + ' 位');
     }
     if (job.kind === 'voices') {
       parts.push((job.done || 0) + '/' + (job.total || 0));
@@ -1872,9 +1897,10 @@
     ).join(' · ');
     box.innerHTML =
       '<div class="top"><strong>' + jobKindLabel(job) + '</strong>' +
-        (job.status === 'running'
+        (job.status === 'running' || job.status === 'queued'
           ? '<span class="badge accent">' +
-            (job.paused ? '已暂停' : job.pausing ? '暂停中' : '后台运行') + '</span>'
+            (job.status === 'queued' ? '排队中'
+              : job.paused ? '已暂停' : job.pausing ? '暂停中' : '后台运行') + '</span>'
           : '') +
         jobElapsedChip(job) + jobEtaChips(job, false) +
         '<span class="spacer"></span><span class="pct">' +
@@ -1917,7 +1943,7 @@
       }
       entry.job = job;
       renderCardJob(bookId, job);
-      if (job.status === 'running') {
+      if (job.status === 'running' || job.status === 'queued') {
         entry.timer = setTimeout(() => pollWatchJob(bookId), 900);
         return;
       }
@@ -1940,10 +1966,12 @@
   async function loadActiveJobs() {
     try {
       const data = await api('/api/library/sync/active');
-      const job = data && data.job;
-      if (job && job.book_id && !S.jobs[job.book_id]) {
-        watchJob(job.book_id, job.id);
-      }
+      const jobs = (data && data.jobs) || (data && data.job ? [data.job] : []);
+      jobs.forEach(job => {
+        if (job && job.book_id && job.id && !S.jobs[job.book_id]) {
+          watchJob(job.book_id, job.id);
+        }
+      });
     } catch (e) {}
   }
 
@@ -3078,11 +3106,9 @@
     let activeJob = null;
     try {
       const active = await api('/api/library/sync/active');
-      const job = active && active.job;
-      if (job && job.kind === 'voices' &&
-          String(job.book_id) === String(book.id)) {
-        activeJob = job;
-      }
+      const jobs = (active && active.jobs) || (active && active.job ? [active.job] : []);
+      activeJob = jobs.find(job => job && job.kind === 'voices' &&
+        String(job.book_id) === String(book.id)) || null;
     } catch (e) {}
     const services = (S.data && S.data.services) || [];
     const defaultService = services.find(s => s.is_default) || services[0] || null;
@@ -3149,9 +3175,10 @@
     if (!s || s.book.id !== book.id || s.running) return;
     try {
       const data = await api('/api/library/sync/active');
-      const job = data && data.job;
-      if (S.voices !== s || !job || job.kind !== 'voices' ||
-          String(job.book_id) !== String(book.id)) return;
+      const jobs = (data && data.jobs) || (data && data.job ? [data.job] : []);
+      const job = jobs.find(row => row && row.kind === 'voices' &&
+        String(row.book_id) === String(book.id));
+      if (S.voices !== s || !job) return;
       s.jobId = job.id;
       setVoicesRunningUI(true);
       renderVoicesProgress(job);
@@ -3792,7 +3819,7 @@
     $('#voicesProgress').hidden = false;
     const pct = Math.max(0, Math.min(100, Number(job.percent) || 0));
     $('#voicesProgressFill').style.width = pct + '%';
-    const labels = { running: '处理中', done: '已完成', cancelled: '已取消', error: '失败' };
+    const labels = { running: '处理中', queued: '排队中', done: '已完成', cancelled: '已取消', error: '失败' };
     s.jobPaused = !!job.paused;
     s.jobPausing = !!job.pausing;
     const pauseBtn = $('#btnVoicesPause');
@@ -3811,10 +3838,15 @@
         pauseBtn.disabled = false;
         pauseBtn.title = '暂停合成并下载';
       }
+    } else {
+      pauseBtn.hidden = true;
     }
     let statusLabel = labels[job.status] || job.status;
     if (job.status === 'running' && job.paused) statusLabel = '已暂停';
     else if (job.status === 'running' && job.pausing) statusLabel = '正在暂停';
+    else if (job.status === 'queued' && Number(job.queue_position) > 0) {
+      statusLabel = '排队中（第 ' + Number(job.queue_position) + ' 位）';
+    }
     let line = statusLabel + ' · ' +
       (job.done || 0) + '/' + (job.total || 0) + ' 项';
     if (job.downloaded_chunks) line += ' · 已下载 ' + job.downloaded_chunks + ' 块';
@@ -3909,6 +3941,13 @@
       }
       s.jobId = res.data.job.id;
       renderVoicesProgress(res.data.job);
+      if (res.data.job.status === 'queued') {
+        const pos = Number(res.data.job.queue_position) || 0;
+        const queue = (res.data.queue || (res.data.job.queue || [])).map(row =>
+          '《' + (row.book_name || row.book_id || '') + '》');
+        toast('已加入排队' + (pos ? '（第 ' + pos + ' 位）' : '') +
+          (queue.length ? '。\n排队列表：' + queue.join('、') : ''));
+      }
       pollVoicesJob();
       watchJob(s.book.id, s.jobId);
     } catch (err) {
@@ -3936,7 +3975,7 @@
       const job = data.job;
       if (!job) throw new Error('任务已不存在（服务可能重启过）');
       renderVoicesProgress(job);
-      if (job.status === 'running') {
+      if (job.status === 'running' || job.status === 'queued') {
         pollVoicesJob();
         return;
       }
@@ -4277,13 +4316,13 @@
   /* ---------------- 查看朗读服务端 ---------------- */
 
   function openBrowseDialog(service) {
-    if (S.browse && S.browse.running) {
-      if (!S.browse.service || String(S.browse.service.id) !== String(service.id)) {
-        toast('还有下载任务在后台运行，等它完成或先取消', true);
-        return;
-      }
+    if (S.browse && S.browse.service &&
+        String(S.browse.service.id) === String(service.id)) {
+      // 同一个服务：保留当前选中的书和勾选，直接重新打开并恢复后台任务列表。
       $('#browseDialog').showModal();
-      if (S.browse.jobId) pollBrowseJob();
+      loadBrowseActiveTasks();
+      scheduleBrowseTasksPoll();
+      if (S.browse.detail) loadBrowseDetail(true);
       return;
     }
     S.browse = {
@@ -4296,14 +4335,8 @@
       selectedVoices: new Set(),
       selectedChapters: new Set(),
       search: '',
-      jobId: null,
-      running: false,
-      jobPaused: false,
-      jobPausing: false,
       loading: false,
-      requestToken: 0,
-      poll: null,
-      log: []
+      requestToken: 0
     };
     $('#browseTitle').textContent = '查看朗读服务 · ' + (service.name || service.url);
     $('#browseBadge').textContent = service.url || '';
@@ -4318,17 +4351,17 @@
     $('#browseChapterHint').textContent = '';
     $('#browseError').hidden = true;
     $('#browseProgress').hidden = true;
-    $('#browseProgressFill').style.width = '0%';
     $('#browseProgressText').textContent = '';
+    $('#browseQueueHint').textContent = '';
     $('#browseEta').innerHTML = '';
-    $('#browseLog').textContent = '';
+    $('#browseTasks').innerHTML = '';
     $('#browseSearch').value = '';
     $('#btnBrowseDownload').disabled = true;
     $('#btnBrowseDownloadOnly').disabled = true;
     $('#btnBrowseDelete').disabled = true;
-    $('#btnBrowsePause').hidden = true;
-    $('#btnBrowseCancel').hidden = true;
     $('#browseDialog').showModal();
+    loadBrowseActiveTasks();
+    scheduleBrowseTasksPoll();
     loadBrowseBooks();
   }
 
@@ -4626,7 +4659,7 @@
     const all = $('#browseAllChapters');
     all.checked = selectable.length > 0 && selected.length === selectable.length;
     all.indeterminate = selected.length > 0 && selected.length < selectable.length;
-    all.disabled = b.running || !selectable.length;
+    all.disabled = !!b.loading || !selectable.length;
     $('#browseSelectedLabel').textContent = '已选 ' + selected.length + ' 章';
     const local = b.detail.local || {};
     const download = $('#btnBrowseDownload');
@@ -4642,10 +4675,11 @@
     const canDelete = selected.some(row =>
       (row.local_voices || []).some(cell => selectedVoiceIds.has(cell.voice_id))
     );
-    download.disabled = b.running || b.loading || !b.localBookId ||
+    const busy = browseLocalBookBusy(b.localBookId);
+    download.disabled = b.loading || !b.localBookId ||
       !selected.length || !b.selectedVoices.size || allLocal;
     let disabledReason = '';
-    if (!b.running && !b.loading) {
+    if (!b.loading) {
       if (!b.localBookId) disabledReason = '没有找到内容 md5 / 章节 md5 匹配的本地书籍，无法下载';
       else if (!selected.length) disabledReason = '先勾选要下载的章节（章节 md5 未对上的会被禁用）';
       else if (!b.selectedVoices.size) disabledReason = '先勾选要下载的音色';
@@ -4657,25 +4691,27 @@
       ? '已全部下载到本地'
       : (count ? '下载所选（' + count + ' 个音色）' : '下载所选');
     const onlyDownload = $('#btnBrowseDownloadOnly');
-    onlyDownload.disabled = b.running || b.loading || !b.localBookId ||
+    onlyDownload.disabled = b.loading || !b.localBookId ||
       !selected.length || !b.selectedVoices.size ||
       !stats || !stats.canDownload;
     let onlyReason = '';
     if (!onlyDownload.disabled) {
       onlyReason = '只下载服务端已经有的朗读数据，不进行合成';
-    } else if (!b.running && !b.loading && stats && selected.length && b.selectedVoices.size && stats.canDownload === 0) {
+    } else if (!b.loading && stats && selected.length && b.selectedVoices.size && stats.canDownload === 0) {
       onlyReason = '所选范围内服务端现有的数据都已经在本地，或服务端没有数据（不会合成）';
     }
     onlyDownload.title = onlyReason || '只下载服务端已经有的朗读数据，不触发合成';
     const del = $('#btnBrowseDelete');
-    del.disabled = b.running || b.loading || !b.localBookId ||
+    del.disabled = b.loading || busy || !b.localBookId ||
       !selected.length || !b.selectedVoices.size || !canDelete;
-    del.title = canDelete
-      ? '删除所选音色在所选章节下的本地朗读数据'
-      : '所选音色在所选章节下没有本地朗读数据';
-    $$('#browseVoices input[data-browse-voice]').forEach(cb => { cb.disabled = !!b.running; });
-    $$('#browseChapters input[data-browse-chapter]').forEach(cb => { cb.disabled = !!b.running; });
-    $('#btnBrowseRefresh').disabled = !!b.running;
+    del.title = busy
+      ? '这本书还有下载任务在运行，等完成或取消后再删除'
+      : (canDelete
+        ? '删除所选音色在所选章节下的本地朗读数据'
+        : '所选音色在所选章节下没有本地朗读数据');
+    $$('#browseVoices input[data-browse-voice]').forEach(cb => { cb.disabled = !!b.loading; });
+    $$('#browseChapters input[data-browse-chapter]').forEach(cb => { cb.disabled = !!b.loading; });
+    $('#btnBrowseRefresh').disabled = !!b.loading;
     const hint = $('#browseChapterHint');
     if (stats) {
       const unit = stats.voices > 1 ? '项' : '章';
@@ -4699,76 +4735,217 @@
     }
   }
 
-  function setBrowseRunningUI(running) {
-    const b = S.browse;
-    if (!b) return;
-    b.running = running;
-    $('#btnBrowsePause').hidden = !running;
-    $('#btnBrowsePause').disabled = false;
-    $('#btnBrowsePause').textContent = '暂停';
-    $('#btnBrowseCancel').hidden = !running;
-    $('#btnBrowseCancel').disabled = false;
-    $('#btnBrowseCancel').textContent = '取消任务';
-    if (!running) {
-      b.jobPaused = false;
-      b.jobPausing = false;
-    }
-    updateBrowseSelection();
+  function browseTaskActive(job) {
+    return !!job && (job.status === 'running' || job.status === 'queued');
   }
 
-  function renderBrowseProgress(job) {
-    const b = S.browse;
-    if (!b || !job) return;
-    renderCardJob(b.localBookId, job);
-    $('#browseProgress').hidden = false;
-    const pct = Math.max(0, Math.min(100, Number(job.percent) || 0));
-    $('#browseProgressFill').style.width = pct + '%';
-    const labels = { running: '下载中', done: '已完成', cancelled: '已取消', error: '失败' };
-    b.jobPaused = !!job.paused;
-    b.jobPausing = !!job.pausing;
-    const pauseBtn = $('#btnBrowsePause');
+  function browseLocalBookBusy(localBookId) {
+    if (!localBookId) return false;
+    return Object.keys(S.browseTasks.jobs).some(id => {
+      const entry = S.browseTasks.jobs[id];
+      if (!entry || !entry.job || !browseTaskActive(entry.job)) return false;
+      return String(entry.bookId || entry.job.book_id || '') === String(localBookId);
+    });
+  }
+
+  function browseTaskStatusLabel(job) {
+    if (!job) return '';
+    if (job.status === 'queued') {
+      const pos = Number(job.queue_position) || 0;
+      return pos ? '排队中（第 ' + pos + ' 位）' : '排队中';
+    }
     if (job.status === 'running') {
-      pauseBtn.hidden = false;
-      if (job.paused) {
-        pauseBtn.textContent = '继续';
-        pauseBtn.disabled = false;
-        pauseBtn.title = '继续合成并下载';
-      } else if (job.pausing) {
-        pauseBtn.textContent = '暂停中…';
-        pauseBtn.disabled = true;
-        pauseBtn.title = '正在暂停当前合成和下载';
-      } else {
-        pauseBtn.textContent = '暂停';
-        pauseBtn.disabled = false;
-        pauseBtn.title = '暂停合成并下载';
+      if (job.paused) return '已暂停';
+      if (job.pausing) return '暂停中';
+      if (job.kind === 'voices') {
+        return job.current && job.current.phase === 'synth' ? '合成中' : '下载中';
       }
+      return '进行中';
     }
-    let statusLabel = labels[job.status] || job.status;
-    if (job.status === 'running' && job.paused) statusLabel = '已暂停';
-    else if (job.status === 'running' && job.pausing) statusLabel = '正在暂停';
-    const current = job.current || {};
-    let line = statusLabel + ' · ' +
-      (job.done || 0) + '/' + (job.total || 0) + ' 项';
-    if (job.downloaded_chunks) line += ' · 已下载 ' + job.downloaded_chunks + ' 块';
-    if (job.failed) line += ' · 失败 ' + job.failed + ' 项';
-    if (current.voice_name) {
-      line += ' · ' + (current.phase === 'synth' ? '合成「' : '下载「') + current.voice_name + '」';
+    return { done: '已完成', cancelled: '已取消', error: '失败' }[job.status] || job.status || '';
+  }
+
+  function browseQueueEntries() {
+    return Object.keys(S.browseTasks.jobs)
+      .map(id => S.browseTasks.jobs[id])
+      .filter(entry => entry && entry.job && entry.job.status === 'queued')
+      .sort((a, b) =>
+        String(a.job.created_at || '').localeCompare(String(b.job.created_at || '')));
+  }
+
+  function browseQueueHintText() {
+    const queued = browseQueueEntries();
+    if (!queued.length) return '';
+    return '排队中：' + queued.map((entry, index) => {
+      const name = entry.job.book_name || entry.bookName || '未知书籍';
+      return '《' + name + '》（第 ' + (index + 1) + ' 位）';
+    }).join('、');
+  }
+
+  function browseTrackJob(bookId, bookName, job) {
+    if (!job || !job.id) return;
+    const prev = S.browseTasks.jobs[job.id] || {
+      jobId: job.id,
+      bookId: bookId || job.book_id || '',
+      bookName: bookName || job.book_name || '',
+      notified: false,
+      finishedAt: 0
+    };
+    prev.jobId = job.id;
+    if (bookId || job.book_id) prev.bookId = bookId || job.book_id;
+    prev.bookName = bookName || job.book_name || prev.bookName || '';
+    prev.job = job;
+    if (browseTaskActive(job)) prev.finishedAt = 0;
+    S.browseTasks.jobs[job.id] = prev;
+    renderBrowseTasks();
+    if (S.browse && S.browse.detail) updateBrowseSelection();
+  }
+
+  function renderBrowseTasks() {
+    const box = $('#browseProgress');
+    if (!box) return;
+    const entries = Object.keys(S.browseTasks.jobs)
+      .map(id => S.browseTasks.jobs[id])
+      .filter(entry => entry && entry.job);
+    if (!entries.length) {
+      box.hidden = true;
+      $('#browseTasks').innerHTML = '';
+      $('#browseProgressText').textContent = '';
+      $('#browseQueueHint').textContent = '';
+      $('#browseEta').innerHTML = '';
+      return;
     }
-    if (current.title) {
-      line += ' · ' + current.title;
-    } else if (Number.isFinite(Number(current.index))) {
-      line += '第 ' + (Number(current.index) + 1) + ' 章';
+    box.hidden = false;
+    entries.sort((a, b) => {
+      const aa = browseTaskActive(a.job) ? 0 : 1;
+      const bb = browseTaskActive(b.job) ? 0 : 1;
+      if (aa !== bb) return aa - bb;
+      return String(b.job.created_at || '').localeCompare(String(a.job.created_at || ''));
+    });
+    const running = entries.filter(entry => entry.job.status === 'running');
+    const queued = entries.filter(entry => entry.job.status === 'queued');
+    let title = '下载中';
+    if (running.length || queued.length) {
+      title += ' · 进行中 ' + running.length + ' 个';
+      if (queued.length) title += ' · 排队 ' + queued.length + ' 个';
+    } else {
+      title += ' · 最近任务';
     }
-    $('#browseProgressText').textContent = line;
-    $('#browseEta').innerHTML = jobElapsedChip(job) + jobEtaChips(job, true);
-    const log = $('#browseLog');
-    log.textContent = (b.log || []).concat([job.message || line]).slice(-40).join('\n');
-    log.scrollTop = log.scrollHeight;
+    $('#browseProgressText').textContent = title;
+    $('#browseQueueHint').textContent = browseQueueHintText();
+    $('#browseEta').innerHTML = '';
+    $('#browseTasks').innerHTML = entries.map(entry => {
+      const job = entry.job;
+      const active = browseTaskActive(job);
+      const pct = Math.max(0, Math.min(100, Number(job.percent) || 0));
+      const label = browseTaskStatusLabel(job);
+      const name = job.book_name || entry.bookName || '未知书籍';
+      const line = jobProgressLine(job);
+      const chips = jobElapsedChip(job) + jobEtaChips(job, false);
+      let actions = '';
+      if (job.status === 'running') {
+        const paused = !!job.paused;
+        actions += '<button type="button" class="btn small" data-browse-task="' +
+          (paused ? 'resume' : 'pause') + '" data-job-id="' + esc(job.id) + '"' +
+          (job.pausing ? ' disabled' : '') + '>' + (paused ? '继续' : '暂停') + '</button>';
+      }
+      if (active) {
+        actions += '<button type="button" class="btn small danger" data-browse-task="cancel" ' +
+          'data-job-id="' + esc(job.id) + '">取消</button>';
+      }
+      const tagClass = job.status === 'error' ? 'warn'
+        : (job.status === 'done' ? 'ok' : (active ? 'accent' : ''));
+      return '<div class="browse-task' + (active ? '' : ' done') + '">' +
+        '<div class="info">' +
+          '<div class="browse-task-head">' +
+            '<strong>' + esc(name) + '</strong>' +
+            '<span class="tag ' + tagClass + '">' + esc(label) + '</span>' +
+            (job.status === 'running'
+              ? '<span class="pct">' + pct + '%</span>'
+              : '') +
+          '</div>' +
+          '<div class="bar"><div class="fill" style="width:' + pct + '%"></div></div>' +
+          '<div class="sub"><span>' + esc(line || '') + '</span>' + chips + '</div>' +
+        '</div>' +
+        (actions ? '<div class="browse-task-actions">' + actions + '</div>' : '') +
+      '</div>';
+    }).join('');
+  }
+
+  async function loadBrowseActiveTasks() {
+    try {
+      const data = await api('/api/library/sync/active');
+      const jobs = (data && data.jobs) || (data && data.job ? [data.job] : []);
+      jobs.forEach(job => {
+        if (!job || !job.id || job.kind !== 'voices') return;
+        browseTrackJob(job.book_id, job.book_name, job);
+      });
+      renderBrowseTasks();
+      scheduleBrowseTasksPoll();
+    } catch (e) {}
+  }
+
+  function scheduleBrowseTasksPoll() {
+    if (!Object.keys(S.browseTasks.jobs).length) return;
+    if (S.browseTasks.timer) clearTimeout(S.browseTasks.timer);
+    S.browseTasks.timer = setTimeout(pollBrowseTasksOnce, 900);
+  }
+
+  async function pollBrowseTasksOnce() {
+    S.browseTasks.timer = null;
+    const dialogOpen = !!document.querySelector('#browseDialog[open]');
+    const entries = Object.keys(S.browseTasks.jobs).map(id => S.browseTasks.jobs[id]);
+    let refreshDetail = false;
+    for (const entry of entries) {
+      if (!entry || !entry.job || !browseTaskActive(entry.job)) continue;
+      try {
+        const data = await api('/api/library/books/' + encodeURIComponent(entry.bookId) +
+          '/readaloud/sync/status?job_id=' + encodeURIComponent(entry.jobId));
+        const next = data && data.job;
+        entry.job = next || Object.assign({}, entry.job, {
+          status: 'error',
+          message: '任务已不存在（服务可能重启过）'
+        });
+        if (!browseTaskActive(entry.job) && !entry.notified) {
+          entry.notified = true;
+          entry.finishedAt = Date.now();
+          if (dialogOpen) {
+            const msg = entry.job.message ||
+              (entry.job.status === 'cancelled' ? '下载已取消'
+                : entry.job.status === 'error' ? '下载失败' : '下载完成');
+            toast(msg, entry.job.status === 'error');
+          }
+          if (S.browse && String(entry.bookId) === String(S.browse.localBookId)) {
+            refreshDetail = true;
+          }
+        }
+      } catch (e) {}
+    }
+    const now = Date.now();
+    Object.keys(S.browseTasks.jobs).forEach(id => {
+      const entry = S.browseTasks.jobs[id];
+      if (!entry || !entry.job) return;
+      if (browseTaskActive(entry.job)) {
+        entry.finishedAt = 0;
+        return;
+      }
+      if (!entry.finishedAt) entry.finishedAt = now;
+      else if (now - entry.finishedAt > 12000) delete S.browseTasks.jobs[id];
+    });
+    renderBrowseTasks();
+    if (refreshDetail && S.browse && S.browse.detail) {
+      try { await loadBrowseDetail(true); } catch (e) {}
+      renderBrowseTasks();
+    }
+    if (document.querySelector('#browseDialog[open]')) {
+      updateBrowseSelection();
+    }
+    scheduleBrowseTasksPoll();
   }
 
   async function startBrowseDownload(downloadOnly) {
     const b = S.browse;
-    if (!b || b.running || !b.detail) return;
+    if (!b || !b.detail || b.loading) return;
     if (!b.localBookId) {
       toast('没有找到内容 md5 / 章节 md5 匹配的本地书籍，请先把同一本书导入书库', true);
       return;
@@ -4801,14 +4978,12 @@
     });
     const url = '/api/library/books/' + encodeURIComponent(b.localBookId) +
       '/readaloud/voices/sync';
-    setBrowseRunningUI(true);
+    const bookName = (b.detail.remote_book || {}).name ||
+      (b.detail.local || {}).name || b.bookId || '';
     $('#browseError').hidden = true;
-    $('#browseProgress').hidden = false;
-    $('#browseProgressFill').style.width = '0%';
     $('#browseProgressText').textContent = downloadOnly ? '正在创建仅下载任务…' : '正在创建下载任务…';
-    $('#browseEta').innerHTML = '';
-    b.log = [];
-    b.jobId = null;
+    $('#browseQueueHint').textContent = '';
+    $('#browseProgress').hidden = false;
     try {
       let res = await apiRaw(url, 'POST', payload(false));
       if (!downloadOnly && !res.ok && res.status === 409 && res.data && res.data.confirm_required) {
@@ -4822,23 +4997,40 @@
         throw new Error((res.data && (res.data.error || res.data.message)) ||
           (res.status + ' 请求失败'));
       }
-      b.jobId = res.data.job.id;
-      renderBrowseProgress(res.data.job);
-      watchJob(b.localBookId, b.jobId);
-      pollBrowseJob();
+      const data = res.data || {};
+      const job = data.job;
+      if (!job || !job.id) throw new Error('服务端没有返回任务信息');
+      browseTrackJob(b.localBookId, bookName, job);
+      if (job.status === 'queued') {
+        const pos = Number(job.queue_position) || 0;
+        const queue = (data.queue || (job.queue || [])).map(row =>
+          '《' + (row.book_name || row.book_id || '') + '》');
+        toast('《' + bookName + '》需要合成语料，已加入排队' +
+          (pos ? '（第 ' + pos + ' 位）' : '') +
+          (queue.length ? '。\n排队列表：' + queue.join('、') : ''));
+      } else {
+        toast('已开始' + (downloadOnly ? '仅下载' : (stats.synth ? '合成并下载' : '下载')) +
+          '《' + bookName + '》，可以继续选择其他书籍。');
+      }
+      scheduleBrowseTasksPoll();
+      watchJob(b.localBookId, job.id);
     } catch (err) {
-      setBrowseRunningUI(false);
       $('#browseError').textContent = '启动下载失败：' + err.message;
       $('#browseError').hidden = false;
       $('#browseProgressText').textContent = '启动失败';
+      toast('启动下载失败：' + err.message, true);
     }
   }
 
   async function deleteBrowseSelected() {
     const b = S.browse;
-    if (!b || b.running || b.loading || !b.detail) return;
+    if (!b || b.loading || !b.detail) return;
     if (!b.localBookId) {
       toast('没有找到内容 md5 / 章节 md5 匹配的本地书籍', true);
+      return;
+    }
+    if (browseLocalBookBusy(b.localBookId)) {
+      toast('这本书还有下载任务在运行，等完成或取消后再删除', true);
       return;
     }
     const chapters = Array.from(b.selectedChapters).sort((a, c) => a - c);
@@ -4882,90 +5074,29 @@
     }
   }
 
-  function pollBrowseJob() {
-    const b = S.browse;
-    if (!b || !b.jobId) return;
-    if (b.poll) clearTimeout(b.poll);
-    b.poll = setTimeout(pollBrowseJobOnce, 900);
-  }
-
-  async function pollBrowseJobOnce() {
-    const b = S.browse;
-    if (!b || !b.jobId) return;
-    b.poll = null;
+  async function browseTaskAction(action, jobId) {
+    const entry = S.browseTasks.jobs[jobId];
+    if (!entry || !entry.job) return;
+    const bookId = entry.bookId || entry.job.book_id;
+    if (!bookId) return;
     try {
-      const data = await api('/api/library/books/' + encodeURIComponent(b.localBookId) +
-        '/readaloud/sync/status?job_id=' + encodeURIComponent(b.jobId));
-      const job = data.job;
-      if (!job) throw new Error('任务已不存在（服务可能重启过）');
-      renderBrowseProgress(job);
-      if (job.status === 'running') {
-        pollBrowseJob();
-        return;
+      const data = await jsonApi('/api/library/books/' + encodeURIComponent(bookId) +
+        '/readaloud/sync/' + action, 'POST', { job_id: jobId });
+      if (data && data.job) browseTrackJob(bookId, entry.bookName, data.job);
+      if (action === 'cancel') {
+        toast(data && data.ok === false ? '任务已经结束' : '正在取消：已请求停止下载和朗读服务合成');
+      } else {
+        toast(action === 'resume' ? '正在继续合成并下载…' : '正在暂停…');
       }
-      setBrowseRunningUI(false);
-      const labels = { done: '下载完成', cancelled: '已取消', error: '下载失败' };
-      toast(job.message || labels[job.status] || job.status, job.status === 'error');
-      await load(true);
-      await loadBrowseDetail(true);
+      scheduleBrowseTasksPoll();
     } catch (err) {
-      setBrowseRunningUI(false);
-      $('#browseError').textContent = '查询下载进度失败：' + err.message;
-      $('#browseError').hidden = false;
-    }
-  }
-
-  async function cancelBrowseJob() {
-    const b = S.browse;
-    if (!b || !b.jobId) return;
-    const btn = $('#btnBrowseCancel');
-    btn.disabled = true;
-    btn.textContent = '取消中…';
-    try {
-      const data = await jsonApi('/api/library/books/' + encodeURIComponent(b.localBookId) +
-        '/readaloud/sync/cancel', 'POST', { job_id: b.jobId });
-      if (data.job) renderBrowseProgress(data.job);
-      toast(data.ok ? '正在取消：已请求停止下载和朗读服务合成' : '任务已经结束');
-    } catch (err) {
-      toast('取消失败：' + err.message, true);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = '取消任务';
-    }
-  }
-
-  async function toggleBrowsePause() {
-    const b = S.browse;
-    if (!b || !b.jobId) return;
-    const resume = !!b.jobPaused;
-    const btn = $('#btnBrowsePause');
-    btn.disabled = true;
-    let rendered = false;
-    try {
-      const data = await jsonApi('/api/library/books/' + encodeURIComponent(b.localBookId) +
-        '/readaloud/sync/' + (resume ? 'resume' : 'pause'), 'POST',
-        { job_id: b.jobId });
-      if (data.job) {
-        renderBrowseProgress(data.job);
-        rendered = true;
-      }
-      toast(resume ? '正在继续合成并下载…' : '正在暂停…');
-    } catch (err) {
-      toast((resume ? '继续' : '暂停') + '失败：' + err.message, true);
-    } finally {
-      btn.disabled = rendered ? !!b.jobPausing : false;
+      const label = action === 'cancel' ? '取消' : action === 'resume' ? '继续' : '暂停';
+      toast(label + '失败：' + err.message, true);
     }
   }
 
   function closeBrowseDialog() {
-    const b = S.browse;
-    if (b && b.running) {
-      if (!confirm('下载任务还在后台运行（会继续下载/合成）。\n\n确定关闭？')) return false;
-    }
-    if (b && b.poll) {
-      clearTimeout(b.poll);
-      b.poll = null;
-    }
+    // 关闭对话框不打断后台任务，也不弹确认；可以随时重新打开「查看」继续查看进度。
     return true;
   }
 
@@ -4977,7 +5108,6 @@
   $('#browseBooks').addEventListener('click', e => {
     const btn = e.target.closest('[data-browse-book]');
     if (!btn || !S.browse) return;
-    if (S.browse.running) return;
     selectBrowseBook(btn.dataset.browseBook);
   });
   $('#browseVoices').addEventListener('change', e => {
@@ -5008,18 +5138,15 @@
     renderBrowseDetail();
   });
   $('#btnBrowseRefresh').addEventListener('click', () => {
-    if (S.browse && !S.browse.running) loadBrowseBooks();
+    if (S.browse && !S.browse.loading) loadBrowseBooks();
   });
   $('#btnBrowseDownload').addEventListener('click', () => startBrowseDownload(false));
   $('#btnBrowseDownloadOnly').addEventListener('click', () => startBrowseDownload(true));
   $('#btnBrowseDelete').addEventListener('click', deleteBrowseSelected);
-  $('#btnBrowsePause').addEventListener('click', toggleBrowsePause);
-  $('#btnBrowseCancel').addEventListener('click', cancelBrowseJob);
-  $('#browseDialog').addEventListener('close', () => {
-    if (S.browse && S.browse.poll) {
-      clearTimeout(S.browse.poll);
-      S.browse.poll = null;
-    }
+  $('#browseTasks').addEventListener('click', e => {
+    const btn = e.target.closest('[data-browse-task]');
+    if (!btn) return;
+    browseTaskAction(btn.dataset.browseTask, btn.dataset.jobId);
   });
 
   let dragDepth = 0;

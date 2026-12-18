@@ -19,6 +19,14 @@ class ManageBrowseTests(unittest.TestCase):
         self.assertNotIn("下载到本地 <select", html)
         self.assertIn("本地书库有内容 md5 匹配的书时可以直接下载", html)
 
+    def test_browse_downloads_can_run_concurrently_and_show_queue(self) -> None:
+        html = (ROOT / "web" / "manage.html").read_text(encoding="utf-8")
+        self.assertIn('id="browseTasks"', html)
+        self.assertIn("已加入排队", html)
+        self.assertIn("排队中：", html)
+        self.assertNotIn("下载任务还在后台运行（会继续下载/合成）", html)
+        self.assertNotIn("if (S.browse.running) return;", html)
+
     def test_switching_remote_book_repicks_local_book(self) -> None:
         node = shutil.which("node") or shutil.which("node.exe")
         if not node:
