@@ -3,9 +3,7 @@
 
 from __future__ import annotations
 
-import shutil
 import sys
-import tempfile
 import threading
 import time
 import unittest
@@ -17,13 +15,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import server  # noqa: E402
+from tests._tempdirs import make_temp_dir  # noqa: E402
 
 
 class VoicesPipelineTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="ebook-voices-pipeline-"))
+        self.tmp = make_temp_dir(self, "ebook-voices-pipeline-")
         self.library = server.Library(self.tmp / "data")
-        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
 
     def _job(self, job_id: str = "j1") -> dict:
         job = {

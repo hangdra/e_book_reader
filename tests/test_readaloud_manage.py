@@ -4,9 +4,7 @@
 from __future__ import annotations
 
 import json
-import shutil
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -14,11 +12,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import server  # noqa: E402
+from tests._tempdirs import make_temp_dir  # noqa: E402
 
 
 class ReadaloudManageTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="ebook-readaloud-"))
+        self.tmp = make_temp_dir(self, "ebook-readaloud-")
         self.data_dir = self.tmp / "data"
         self.library = server.Library(self.data_dir)
         # 模拟没有配置朗读服务，只管理本地语料
@@ -38,9 +37,6 @@ class ReadaloudManageTests(unittest.TestCase):
         self.audio = self.data_dir / "readaloud" / "测试书.readaloud"
         self._write_corpus(self.audio, "v1", "音色一", [0, 1])
         self._write_corpus(self.audio / "voices" / "v2", "v2", "音色二", [1])
-
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     @staticmethod
     def _write_corpus(path: Path, voice_id: str, voice_name: str,
@@ -116,6 +112,14 @@ class ReadaloudManageTests(unittest.TestCase):
             "audio_dir": "readaloud/测试书-旧版.readaloud",
         })["book"]["id"]
         remote_md5 = str(identity.get("book_md5") or "")
+        remote_chapters = [
+            {
+                "index": row["index"],
+                "title": row.get("title") or "",
+                "md5": row.get("md5") or "",
+            }
+            for row in identity.get("chapters") or []
+        ]
 
         def fake_get_json(base, path, timeout=None):
             if path == "/api/v1/reader/books":
@@ -130,6 +134,36 @@ class ReadaloudManageTests(unittest.TestCase):
                         "storage_dir": "/remote",
                     }]
                 }
+            if path == "/api/v1/reader/books/remote-book/corpus":
+                return {
+                    "book_id": "remote-book",
+                    "name": "测试书",
+                    "chapters": remote_chapters,
+                    "voices": [
+                        {
+                            "variant_id": "var-v1",
+                            "voice_id": "v1",
+                            "voice_name": "音色一",
+                            "chapters": {
+                                "0": {"chunks_done": 1, "chunks_total": 1,
+                                      "duration_ms": 1000, "bytes": 100},
+                                "1": {"chunks_done": 1, "chunks_total": 1,
+                                      "duration_ms": 1000, "bytes": 101},
+                            },
+                        },
+                        {
+                            "variant_id": "var-v2",
+                            "voice_id": "v2",
+                            "voice_name": "音色二",
+                            "chapters": {
+                                "0": {"chunks_done": 2, "chunks_total": 2,
+                                      "duration_ms": 4000, "bytes": 2048},
+                                "1": {"chunks_done": 1, "chunks_total": 1,
+                                      "duration_ms": 1000, "bytes": 512},
+                            },
+                        },
+                    ],
+                }
             raise AssertionError("unexpected path: " + path)
 
         self.library._tts_get_json = fake_get_json
@@ -143,6 +177,84 @@ class ReadaloudManageTests(unittest.TestCase):
         self.assertTrue(candidates[0]["content_match"])
         self.assertTrue(any(c["id"] == other_id and not c["content_match"]
                             for c in candidates))
+        # 本地音色一已有 2 章、音色二只有第 1 章：还缺音色二的第 0 章。
+        self.assertEqual(row["downloadable_chapters"], 1)
+        self.assertEqual(row["downloadable_cells"], 1)
+        self.assertEqual(row["downloadable_chunks"], 2)
+        self.assertEqual(row["downloadable_duration_ms"], 4000)
+        self.assertEqual(row["downloadable_bytes"], 2048)
+        self.assertEqual(row["downloadable_voices"], ["v2"])
+
+    def test_browse_sorts_books_with_downloadable_data_first(self) -> None:
+        svc = self.library.add_service({
+            "name": "假朗读服务", "url": "http://tts.invalid", "is_default": True,
+        })["service"]
+        identity, _ = self.library.identity_for_book(
+            self.library.get_book_raw(self.book_id)
+        )
+        remote_md5 = str(identity.get("book_md5") or "")
+        chapters = [
+            {
+                "index": row["index"],
+                "title": row.get("title") or "",
+                "md5": row.get("md5") or "",
+            }
+            for row in identity.get("chapters") or []
+        ]
+        local_cells = {
+            str(row["index"]): {
+                "chunks_done": 1, "chunks_total": 1,
+                "duration_ms": 1000, "bytes": 100,
+            }
+            for row in identity.get("chapters") or []
+        }
+        missing_cells = dict(local_cells)
+        missing_cells["0"] = {
+            "chunks_done": 2, "chunks_total": 2,
+            "duration_ms": 3000, "bytes": 1024,
+        }
+
+        def fake_get_json(base, path, timeout=None):
+            if path == "/api/v1/reader/books":
+                return {
+                    "books": [
+                        {"book_id": "full-book", "name": "测试书",
+                         "md5": remote_md5, "total": 2, "storage_dir": "/remote"},
+                        {"book_id": "missing-book", "name": "测试书",
+                         "md5": remote_md5, "total": 2, "storage_dir": "/remote"},
+                    ]
+                }
+            if path.endswith("/full-book/corpus"):
+                return {
+                    "book_id": "full-book", "name": "测试书", "chapters": chapters,
+                    "voices": [{
+                        "variant_id": "var", "voice_id": "v1",
+                        "voice_name": "音色一", "chapters": local_cells,
+                    }],
+                }
+            if path.endswith("/missing-book/corpus"):
+                return {
+                    "book_id": "missing-book", "name": "测试书", "chapters": chapters,
+                    "voices": [{
+                        "variant_id": "var", "voice_id": "v1",
+                        "voice_name": "音色一", "chapters": missing_cells,
+                    }],
+                }
+            raise AssertionError("unexpected path: " + path)
+
+        self.library._tts_get_json = fake_get_json
+        data = self.library.browse_service(svc["id"])
+        self.assertEqual(
+            [row["book_id"] for row in data["books"]],
+            ["missing-book", "full-book"],
+        )
+        missing = data["books"][0]
+        full = data["books"][1]
+        self.assertEqual(missing["downloadable_chapters"], 1)
+        self.assertEqual(missing["downloadable_chunks"], 1)
+        self.assertEqual(missing["downloadable_duration_ms"], 1500)
+        self.assertEqual(missing["downloadable_bytes"], 512)
+        self.assertEqual(full["downloadable_chapters"], 0)
 
     def test_full_cover_requires_every_chapter_sentence(self) -> None:
         public = self.library.get_book_public(self.book_id)

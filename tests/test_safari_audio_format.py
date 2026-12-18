@@ -5,11 +5,9 @@ from __future__ import annotations
 
 import json
 import math
-import shutil
 import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import unittest
 import urllib.request
@@ -20,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import server  # noqa: E402
+from tests._tempdirs import make_temp_dir  # noqa: E402
 
 
 def _write_wav(path: Path, seconds: float = 0.2, sample_rate: int = 24000) -> None:
@@ -37,7 +36,7 @@ def _write_wav(path: Path, seconds: float = 0.2, sample_rate: int = 24000) -> No
 
 class SafariAudioTranscodeTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="ebook-safari-audio-"))
+        self.tmp = make_temp_dir(self, "ebook-safari-audio-")
         self.data_dir = self.tmp / "data"
         self.library = server.Library(self.data_dir)
         self.book_file = self.tmp / "测试书.txt"
@@ -51,9 +50,6 @@ class SafariAudioTranscodeTests(unittest.TestCase):
         self.audio = self.data_dir / "readaloud" / "测试书.readaloud"
         self.audio.mkdir(parents=True, exist_ok=True)
         self._write_opus_corpus()
-
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _write_opus_corpus(self) -> None:
         ffmpeg = server.find_ffmpeg()

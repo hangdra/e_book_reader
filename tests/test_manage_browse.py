@@ -5,11 +5,14 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-import tempfile
+import sys
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from tests._tempdirs import temporary_directory  # noqa: E402
 
 
 class ManageBrowseTests(unittest.TestCase):
@@ -24,6 +27,9 @@ class ManageBrowseTests(unittest.TestCase):
         self.assertIn('id="browseTasks"', html)
         self.assertIn("已加入排队", html)
         self.assertIn("排队中：", html)
+        self.assertIn("browse-book-hint", html)
+        self.assertIn("downloadable_chapters", html)
+        self.assertIn("可下载 ", html)
         self.assertNotIn("下载任务还在后台运行（会继续下载/合成）", html)
         self.assertNotIn("if (S.browse.running) return;", html)
 
@@ -72,7 +78,7 @@ const api = new Function(
   process.stdout.write('ok');
 })().catch(err => { console.error(err); process.exit(1); });
 """
-        with tempfile.TemporaryDirectory(prefix="ebook-manage-browse-") as tmp:
+        with temporary_directory("ebook-manage-browse-") as tmp:
             script = Path(tmp) / "check.js"
             script.write_text(source, encoding="utf-8")
             result = subprocess.run(

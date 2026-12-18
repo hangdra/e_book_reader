@@ -4,9 +4,7 @@
 from __future__ import annotations
 
 import json
-import shutil
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -14,19 +12,18 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import server  # noqa: E402
+from tests._tempdirs import make_temp_dir  # noqa: E402
 
 
 class AudioReuseTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="ebook-reuse-"))
+        self.tmp = make_temp_dir(self, "ebook-reuse-")
         self.library = server.Library(self.tmp / "data")
         self.book_file = self.tmp / "book.txt"
         self.book_file.write_text(
             "第一章 甲\n这是第一段。这是第二段。\n第二章 乙\n城门缓缓关上。\n",
             encoding="utf-8",
         )
-        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
-
     def _make_local_corpus(self, name: str, identity: dict, *, fingerprints=True) -> Path:
         directory = self.library.dir / "readaloud" / f"{name}.readaloud"
         directory.mkdir(parents=True, exist_ok=True)

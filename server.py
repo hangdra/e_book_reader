@@ -4109,6 +4109,176 @@ class Library:
                 )
         return out
 
+    @staticmethod
+    def _browse_download_summary(identity: dict, local_corpora: dict,
+                                 remote: dict, remote_file_md5: str = "",
+                                 remote_text_md5: str = "") -> dict:
+        """统计服务端这本书还有多少语料是本地没有的（章 / 时长 / 大小）。"""
+        empty = {
+            "downloadable_chapters": 0,
+            "downloadable_cells": 0,
+            "downloadable_chunks": 0,
+            "downloadable_duration_ms": 0,
+            "downloadable_bytes": 0,
+            "downloadable_voices": [],
+        }
+        chapters = remote.get("chapters") if isinstance(remote.get("chapters"), list) else []
+        voices = remote.get("voices") if isinstance(remote.get("voices"), list) else []
+        if not chapters or not voices:
+            return empty
+        identity = identity if isinstance(identity, dict) else {}
+        local_by_md5: dict[str, int] = {}
+        local_by_index: dict[int, dict] = {}
+        for row in identity.get("chapters") or []:
+            if not isinstance(row, dict):
+                continue
+            idx = as_int(row.get("index"), -1)
+            if idx < 0:
+                continue
+            md5 = str(row.get("md5") or "")
+            if md5 and md5 not in local_by_md5:
+                local_by_md5[md5] = idx
+            if idx not in local_by_index:
+                local_by_index[idx] = row
+        source_match = bool(
+            (remote_file_md5 and remote_file_md5 == str(identity.get("file_md5") or ""))
+            or (remote_text_md5 and remote_text_md5 == str(identity.get("text_md5") or ""))
+        )
+        aligned: dict[int, int | None] = {}
+        for chapter in chapters:
+            if not isinstance(chapter, dict):
+                continue
+            idx = as_int(chapter.get("index"), -1)
+            if idx < 0:
+                continue
+            local_index = local_by_md5.get(str(chapter.get("md5") or ""))
+            if local_index is None and source_match:
+                local_row = local_by_index.get(idx)
+                remote_title = str(chapter.get("title") or "").strip()
+                local_title = str((local_row or {}).get("title") or "").strip()
+                if local_row is not None and (
+                    not remote_title or not local_title or remote_title == local_title
+                ):
+                    local_index = idx
+            aligned[idx] = local_index
+        if not any(local_index is not None for local_index in aligned.values()):
+            # 本地书和这本书完全对不上章节（同名不同内容）：点进去也没法下载。
+            return empty
+        voice_keys: dict[str, list[str]] = {}
+        for key, info in (local_corpora or {}).items():
+            if not isinstance(info, dict):
+                continue
+            voice = info.get("voice") if isinstance(info.get("voice"), dict) else {}
+            voice_id = str(voice.get("voice_id") or "")
+            voice_keys.setdefault(voice_id, []).append(str(key))
+        missing_chapters: set[int] = set()
+        missing_voice_ids: set[str] = set()
+        cells = chunks = duration_ms = total_bytes = 0
+        for voice in voices:
+            if not isinstance(voice, dict):
+                continue
+            voice_id = str(voice.get("voice_id") or "")
+            chapter_cells = voice.get("chapters")
+            if not isinstance(chapter_cells, dict):
+                continue
+            keys = voice_keys.get(voice_id, [])
+            for raw_index, cell in chapter_cells.items():
+                if not isinstance(cell, dict):
+                    continue
+                chapter_index = as_int(raw_index, -1)
+                if chapter_index < 0:
+                    continue
+                chunks_done = as_int(cell.get("chunks_done"), 0)
+                if chunks_done <= 0:
+                    continue
+                local_index = aligned.get(chapter_index)
+                local_chunks = 0
+                if local_index is not None:
+                    for key in keys:
+                        info = (local_corpora or {}).get(key) or {}
+                        local_chapters = (
+                            info.get("chapters")
+                            if isinstance(info.get("chapters"), dict) else {}
+                        )
+                        local_chunks = max(
+                            local_chunks, as_int(local_chapters.get(local_index), 0)
+                        )
+                if local_chunks >= chunks_done:
+                    continue
+                missing = chunks_done - local_chunks
+                ratio = missing / chunks_done
+                missing_chapters.add(chapter_index)
+                cells += 1
+                chunks += missing
+                duration_ms += int(round(as_int(cell.get("duration_ms"), 0) * ratio))
+                total_bytes += int(round(as_int(cell.get("bytes"), 0) * ratio))
+                if voice_id:
+                    missing_voice_ids.add(voice_id)
+        if not cells:
+            return empty
+        return {
+            "downloadable_chapters": len(missing_chapters),
+            "downloadable_cells": cells,
+            "downloadable_chunks": chunks,
+            "downloadable_duration_ms": duration_ms,
+            "downloadable_bytes": total_bytes,
+            "downloadable_voices": sorted(missing_voice_ids),
+        }
+
+    def _remote_book_corpus(self, base: str, remote_book_id: str) -> dict:
+        """读取服务端一本书所有音色的逐章语料；旧服务端退回默认音色 status。"""
+        rid = quote(str(remote_book_id or ""), safe="")
+        if not rid:
+            return {}
+        try:
+            data = self._tts_get_json(base, f"/api/v1/reader/books/{rid}/corpus")
+            if isinstance(data, dict) and isinstance(data.get("voices"), list):
+                return data
+        except ApiError:
+            pass
+        try:
+            status = self._tts_get_json(base, f"/api/v1/reader/books/{rid}/status")
+        except ApiError:
+            return {}
+        if not isinstance(status, dict):
+            return {}
+        chapters = [
+            row for row in status.get("chapters") or [] if isinstance(row, dict)
+        ]
+        if not chapters:
+            return {}
+        cells: dict[str, dict] = {}
+        for row in chapters:
+            idx = as_int(row.get("index"), -1)
+            if idx < 0:
+                continue
+            cells[str(idx)] = {
+                "chunks_done": as_int(row.get("chunks_done"), 0),
+                "chunks_total": as_int(row.get("chunks_total"), 0),
+                "ready": bool(row.get("ready")),
+                "bytes": as_int(row.get("bytes"), 0),
+                "duration_ms": as_int(row.get("duration_ms"), 0),
+            }
+        return {
+            "book_id": str(remote_book_id or ""),
+            "name": str(status.get("name") or ""),
+            "md5": str(status.get("md5") or ""),
+            "chapters": [
+                {
+                    "index": as_int(row.get("index"), -1),
+                    "title": str(row.get("title") or ""),
+                    "md5": str(row.get("md5") or ""),
+                }
+                for row in chapters
+            ],
+            "voices": [{
+                "variant_id": str(status.get("variant_id") or ""),
+                "voice_id": str(status.get("voice_id") or ""),
+                "voice_name": str(status.get("voice_name") or ""),
+                "chapters": cells,
+            }],
+        }
+
     def browse_service(self, service_id: str = "") -> dict:
         """朗读服务端有哪些书（按名称给出本地候选，点进去再按 md5 对齐）。"""
         service = self._service_raw(service_id)
@@ -4125,6 +4295,17 @@ class Library:
             payload["error"] = str(exc)
             return payload
         local = payload["local_books"]
+        try:
+            with self.lock:
+                books_doc = read_json_file(self.books_file, {"version": 1, "books": []})
+            local_raw = {
+                str(row.get("id")): row
+                for row in books_doc.get("books") or []
+                if isinstance(row, dict)
+            }
+        except Exception:  # noqa: BLE001
+            local_raw = {}
+        summary_jobs: list[tuple[dict, dict, dict]] = []
         for book in remote_books:
             name = str(book.get("name") or "").strip()
             key = normalize_book_name(name)
@@ -4165,6 +4346,69 @@ class Library:
                 )
             )
             book["local_candidates"] = matches[:5]
+            book.update({
+                "downloadable_chapters": 0,
+                "downloadable_cells": 0,
+                "downloadable_chunks": 0,
+                "downloadable_duration_ms": 0,
+                "downloadable_bytes": 0,
+                "downloadable_voices": [],
+            })
+            if matches:
+                local_book = local_raw.get(str(matches[0].get("id") or ""))
+                if local_book is not None:
+                    identity = self._cached_identity(local_book)
+                    if not identity:
+                        try:
+                            identity, _ = self.identity_for_book(local_book)
+                        except Exception:  # noqa: BLE001
+                            identity = {}
+                    if identity:
+                        try:
+                            corpora = self._local_corpus_map(local_book)
+                        except Exception:  # noqa: BLE001
+                            corpora = {}
+                        summary_jobs.append((book, identity, corpora))
+
+        def summarize(job: tuple[dict, dict, dict]) -> tuple[dict, dict] | None:
+            book, identity, corpora = job
+            try:
+                data = self._remote_book_corpus(
+                    base, str(book.get("book_id") or "")
+                )
+                if not data:
+                    return None
+                return book, self._browse_download_summary(
+                    identity,
+                    corpora,
+                    data,
+                    str(book.get("file_md5") or ""),
+                    str(book.get("text_md5") or ""),
+                )
+            except Exception:  # noqa: BLE001
+                LOG.debug(
+                    "统计服务端书籍可下载数据失败：%s",
+                    book.get("book_id"), exc_info=True,
+                )
+                return None
+
+        if summary_jobs:
+            try:
+                with ThreadPoolExecutor(max_workers=min(8, len(summary_jobs))) as pool:
+                    for result in pool.map(summarize, summary_jobs):
+                        if not result:
+                            continue
+                        book, summary = result
+                        if summary:
+                            book.update(summary)
+            except Exception:  # noqa: BLE001
+                LOG.warning("统计朗读服务端可下载数据失败", exc_info=True)
+
+        remote_books.sort(key=lambda row: (
+            0 if as_int(row.get("downloadable_chapters"), 0) > 0 else 1,
+            -as_int(row.get("downloadable_chapters"), 0),
+            -as_int(row.get("downloadable_bytes"), 0),
+        ))
         payload["books"] = remote_books
         return payload
 

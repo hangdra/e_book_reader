@@ -15,11 +15,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 import unittest
 import urllib.error
@@ -30,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import bookid  # noqa: E402
+from tests._tempdirs import make_temp_dir  # noqa: E402
 
 VOICE_ROOT = Path(os.environ.get("NOVEL_TTS_PROJECT", r"F:\code\voice_project"))
 
@@ -85,8 +84,7 @@ class EbookLibraryEndToEndTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        (ROOT / ".tmp").mkdir(exist_ok=True)
-        cls.tmp = Path(tempfile.mkdtemp(prefix="ebook-e2e-", dir=str(ROOT / ".tmp")))
+        cls.tmp = make_temp_dir(cls, "ebook-e2e-", directory=ROOT / ".tmp")
         cls.data_dir = cls.tmp / "ebook-data"
         cls.tts_data = cls.tmp / "tts-data"
         cls.tts_tmp = cls.tmp / "tts-tmp"
@@ -161,8 +159,6 @@ class EbookLibraryEndToEndTests(unittest.TestCase):
                     handle.close()
                 except Exception:
                     pass
-        shutil.rmtree(cls.tmp, ignore_errors=True)
-
     # ---- helpers ---------------------------------------------------------
     def api(self, method: str, path: str, payload=None, timeout: float = 120.0):
         return _http(method, self.ebook_base + path, payload, timeout=timeout)

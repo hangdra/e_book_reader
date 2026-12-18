@@ -5,11 +5,14 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-import tempfile
+import sys
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from tests._tempdirs import temporary_directory  # noqa: E402
 
 
 class ReaderParagraphStreamTests(unittest.TestCase):
@@ -69,7 +72,7 @@ svc.ttsMaxChars = 12;
 assert(api.liveTextLimit() === 12, '优先使用服务端 max_chars');
 process.stdout.write('ok');
 """
-        with tempfile.TemporaryDirectory(prefix="ebook-reader-paragraph-") as tmp:
+        with temporary_directory("ebook-reader-paragraph-") as tmp:
             script = Path(tmp) / "check.js"
             script.write_text(source, encoding="utf-8")
             result = subprocess.run(
@@ -145,7 +148,7 @@ api.onLiveChapterSynthesized(plan);
 assert(requested.length === 1, '剩余 55 秒不预取');
 process.stdout.write('ok');
 """
-        with tempfile.TemporaryDirectory(prefix="ebook-reader-prefetch-") as tmp:
+        with temporary_directory("ebook-reader-prefetch-") as tmp:
             script = Path(tmp) / "check.js"
             script.write_text(source, encoding="utf-8")
             result = subprocess.run(
@@ -197,7 +200,7 @@ api.maybeSwitchToPregen();
 assert(restarts === 1, '浏览器语音兜底仍可在后台有块后切换');
 process.stdout.write('ok');
 """
-        with tempfile.TemporaryDirectory(prefix="ebook-reader-switch-") as tmp:
+        with temporary_directory("ebook-reader-switch-") as tmp:
             script = Path(tmp) / "check.js"
             script.write_text(source, encoding="utf-8")
             result = subprocess.run(
@@ -252,7 +255,7 @@ const api = new Function(
   process.stdout.write('ok');
 })().catch(err => { console.error(err); process.exit(1); });
 """
-        with tempfile.TemporaryDirectory(prefix="ebook-reader-voice-cache-") as tmp:
+        with temporary_directory("ebook-reader-voice-cache-") as tmp:
             script = Path(tmp) / "check.js"
             script.write_text(source, encoding="utf-8")
             result = subprocess.run(
@@ -310,7 +313,7 @@ assert(ids.indexOf('v_stale') < 0, '其它服务记住的旧音色不显示');
 assert(ids.indexOf('v_remote_stale') < 0, '既不在当前服务也没有本地语料的音色不显示');
 process.stdout.write('ok');
 """
-        with tempfile.TemporaryDirectory(prefix="ebook-reader-voice-list-") as tmp:
+        with temporary_directory("ebook-reader-voice-list-") as tmp:
             script = Path(tmp) / "check.js"
             script.write_text(source, encoding="utf-8")
             result = subprocess.run(

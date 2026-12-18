@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import bookid  # noqa: E402
+from tests._tempdirs import temp_root  # noqa: E402
 
 
 def _expected_book_md5(chapter_sentences: list[list[str]]) -> str:
@@ -302,7 +303,7 @@ class JsParityTests(unittest.TestCase):
             self.skipTest("缺少 tests/js_parity.js")
 
     def _run_js(self, payload: dict) -> dict:
-        fd, path = tempfile.mkstemp(suffix=".json", dir=str(Path(tempfile.gettempdir())))
+        fd, path = tempfile.mkstemp(suffix=".json", dir=str(temp_root()))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(payload, fh, ensure_ascii=False)

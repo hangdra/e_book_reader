@@ -6,11 +6,14 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
-import tempfile
+import sys
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from tests._tempdirs import temporary_directory  # noqa: E402
 
 
 class ReaderLocalFallbackTests(unittest.TestCase):
@@ -168,7 +171,7 @@ assert(toasts.length === 0, '换章不重复提示');
 
 process.stdout.write('ok');
 """
-        with tempfile.TemporaryDirectory(prefix="ebook-reader-fallback-") as tmp:
+        with temporary_directory("ebook-reader-fallback-") as tmp:
             script = Path(tmp) / "check.js"
             script.write_text(node_src, encoding="utf-8")
             result = subprocess.run(

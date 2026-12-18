@@ -8,7 +8,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -16,16 +15,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import server  # noqa: E402
+from tests._tempdirs import make_temp_dir  # noqa: E402
 
 
 class ReaderPauseSettingsTests(unittest.TestCase):
     def setUp(self) -> None:
-        (ROOT / ".tmp").mkdir(exist_ok=True)
-        self.tmp = Path(tempfile.mkdtemp(prefix="ebook-pause-", dir=str(ROOT / ".tmp")))
+        self.tmp = make_temp_dir(self, "ebook-pause-", directory=ROOT / ".tmp")
         self.library = server.Library(self.tmp)
-
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_update_settings_normalizes_reader_pauses(self) -> None:
         doc = self.library.update_settings({

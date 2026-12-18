@@ -6,11 +6,14 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
-import tempfile
+import sys
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from tests._tempdirs import temporary_directory  # noqa: E402
 
 
 class ReaderLiveTests(unittest.TestCase):
@@ -78,7 +81,7 @@ class ReaderLiveTests(unittest.TestCase):
             r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", html, re.S | re.I
         )
         self.assertTrue(scripts)
-        with tempfile.TemporaryDirectory(prefix="ebook-reader-js-") as tmp:
+        with temporary_directory("ebook-reader-js-") as tmp:
             for i, js in enumerate(scripts):
                 path = Path(tmp) / f"reader-{i}.js"
                 path.write_text(js, encoding="utf-8")

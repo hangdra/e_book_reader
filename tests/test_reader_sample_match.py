@@ -5,11 +5,14 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-import tempfile
+import sys
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from tests._tempdirs import temporary_directory  # noqa: E402
 
 
 class ReaderSampleMatchTests(unittest.TestCase):
@@ -50,7 +53,7 @@ assert(api.sampleMatchesFirstSentence(
 ) === false, '真正不一致的首句要报出来');
 process.stdout.write('ok');
 """
-        with tempfile.TemporaryDirectory(prefix="ebook-reader-sample-") as tmp:
+        with temporary_directory("ebook-reader-sample-") as tmp:
             script = Path(tmp) / "check.js"
             script.write_text(source, encoding="utf-8")
             result = subprocess.run(

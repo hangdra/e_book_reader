@@ -5,9 +5,7 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -15,12 +13,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import server  # noqa: E402
+from tests._tempdirs import make_temp_dir  # noqa: E402
 
 
 class ReaderBootRewriteTests(unittest.TestCase):
     def setUp(self) -> None:
-        (ROOT / ".tmp").mkdir(exist_ok=True)
-        self.tmp = Path(tempfile.mkdtemp(prefix="ebook-boot-", dir=str(ROOT / ".tmp")))
+        self.tmp = make_temp_dir(self, "ebook-boot-", directory=ROOT / ".tmp")
         self.library = server.Library(self.tmp)
         services = self.library.list_services()
         self.library.update_service(services[0]["id"], {
@@ -28,9 +26,6 @@ class ReaderBootRewriteTests(unittest.TestCase):
             "url": "http://127.0.0.1:8787",
             "is_default": True,
         })
-
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _boot(self, html: bytes) -> dict:
         text = html.decode("utf-8")

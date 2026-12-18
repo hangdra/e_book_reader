@@ -8,7 +8,6 @@ import math
 import shutil
 import struct
 import sys
-import tempfile
 import time
 import unittest
 import wave
@@ -18,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import server  # noqa: E402
+from tests._tempdirs import make_temp_dir  # noqa: E402
 
 
 def _write_wav(path: Path, seconds: float = 0.2, sample_rate: int = 24000) -> None:
@@ -35,7 +35,7 @@ def _write_wav(path: Path, seconds: float = 0.2, sample_rate: int = 24000) -> No
 
 class LocalCompactTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="ebook-compact-"))
+        self.tmp = make_temp_dir(self, "ebook-compact-")
         self.data_dir = self.tmp / "data"
         self.library = server.Library(self.data_dir)
         self.book_file = self.tmp / "测试书.txt"
@@ -48,9 +48,6 @@ class LocalCompactTests(unittest.TestCase):
         self.book_id = created["book"]["id"]
         self.audio = self.data_dir / "readaloud" / "测试书.readaloud"
         self._write_corpus(self.audio, chunks=2)
-
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     @staticmethod
     def _write_chunk(corpus: Path, chapter: int, chunk: int, *,

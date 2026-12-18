@@ -3,9 +3,7 @@
 
 from __future__ import annotations
 
-import shutil
 import sys
-import tempfile
 import unittest
 import zipfile
 from pathlib import Path
@@ -14,12 +12,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import server  # noqa: E402
+from tests._tempdirs import make_temp_dir  # noqa: E402
 
 
 class BookmarkPersistenceTests(unittest.TestCase):
     def setUp(self) -> None:
-        (ROOT / ".tmp").mkdir(exist_ok=True)
-        self.tmp = Path(tempfile.mkdtemp(prefix="ebook-bookmarks-", dir=str(ROOT / ".tmp")))
+        self.tmp = make_temp_dir(self, "ebook-bookmarks-", directory=ROOT / ".tmp")
         self.library = server.Library(self.tmp)
         self.key = "lib:bk_4b47a81595"
         self.first = {
@@ -30,9 +28,6 @@ class BookmarkPersistenceTests(unittest.TestCase):
             "id": "bm_2", "chapter": 77, "chapterTitle": "第71章",
             "sentence": 48, "text": "第二句", "createdAt": "2026-12-14T16:57:16Z",
         }
-
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_stale_client_never_removes_other_bookmarks(self) -> None:
         self.library.merge_bookmarks({"key": self.key, "bookmarks": [self.first]})

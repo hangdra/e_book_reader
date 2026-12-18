@@ -509,8 +509,14 @@
   }
   .browse-book:hover{ border-color:var(--line); }
   .browse-book.active{ border-color:color-mix(in srgb,var(--accent) 55%,var(--line)); background:var(--accent-soft); }
+  .browse-book.has-download:not(.active){ border-color:color-mix(in srgb,var(--accent) 32%,var(--line)); }
   .browse-book strong{ font-size:12.5px; font-weight:600; line-height:1.35; white-space:normal; overflow-wrap:anywhere; }
   .browse-book .sub{ display:flex; gap:8px; flex-wrap:wrap; font-size:10.5px; color:var(--muted); }
+  .browse-book-hint{
+    align-self:flex-start; margin-top:3px; padding:2px 8px; border-radius:20px;
+    background:var(--accent-soft); color:var(--accent-deep);
+    font-size:10.5px; line-height:1.45; overflow-wrap:anywhere;
+  }
   .browse-main{ gap:7px; }
   .browse-main .voices-id{ margin:0; max-height:none; overflow:visible; }
   .browse-main .voices-id .row{ align-items:flex-start; }
@@ -4414,6 +4420,12 @@
       if (!q) return true;
       return String(book.name || '').toLowerCase().indexOf(q) >= 0 ||
         String(book.book_id || '').toLowerCase().indexOf(q) >= 0;
+    }).slice().sort((a, b) => {
+      const ac = Number(a.downloadable_chapters) || 0;
+      const bc = Number(b.downloadable_chapters) || 0;
+      if ((ac > 0) !== (bc > 0)) return ac > 0 ? -1 : 1;
+      if (ac !== bc) return bc - ac;
+      return (Number(b.downloadable_bytes) || 0) - (Number(a.downloadable_bytes) || 0);
     });
     if (!books.length) {
       $('#browseBooks').innerHTML = '<div class="sync-empty">没有匹配的书</div>';
@@ -4425,14 +4437,35 @@
         ? '<span class="ok">本地：' + esc(candidates[0].name) +
           (candidates[0].content_match ? '（内容 md5 匹配）' : '') + '</span>'
         : '<span>本地无匹配书</span>';
+      const dlChapters = Number(book.downloadable_chapters) || 0;
+      let hint = '';
+      if (dlChapters > 0) {
+        const cells = Number(book.downloadable_cells) || 0;
+        const voices = (book.downloadable_voices || []).length;
+        let text = '可下载 ' + dlChapters + ' 章';
+        if (cells > dlChapters || voices > 1) {
+          text += '（' + cells + ' 个音色章节项' +
+            (voices > 1 ? '，' + voices + ' 个音色' : '') + '）';
+        }
+        const duration = fmtDuration(book.downloadable_duration_ms);
+        if (duration) text += ' · 约 ' + duration;
+        const bytes = Number(book.downloadable_bytes) || 0;
+        if (bytes > 0) {
+          const mb = bytes / 1024 / 1024;
+          text += ' · ' + (mb >= 100 ? mb.toFixed(0) : mb.toFixed(1)) + ' MB';
+        }
+        hint = '<span class="browse-book-hint" title="' + esc(text) + '">⬇ ' +
+          esc(text) + '</span>';
+      }
       return '<button type="button" class="browse-book' +
-        (book.book_id === b.bookId ? ' active' : '') + '" data-browse-book="' +
+        (book.book_id === b.bookId ? ' active' : '') +
+        (dlChapters > 0 ? ' has-download' : '') + '" data-browse-book="' +
         esc(book.book_id) + '" title="' + esc(book.name || book.book_id) + '">' +
         '<strong>' + esc(book.name || book.book_id) + '</strong>' +
         '<span class="sub"><span>' + (Number(book.total) || 0) + ' 章</span>' +
           (book.updated_at ? '<span>' + esc(relTime(book.updated_at)) + '</span>' : '') +
           localTag +
-        '</span></button>';
+        '</span>' + hint + '</button>';
     }).join('');
   }
 

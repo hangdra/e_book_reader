@@ -4,9 +4,7 @@
 from __future__ import annotations
 
 import json
-import shutil
 import sys
-import tempfile
 import threading
 import unittest
 import urllib.request
@@ -16,13 +14,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import server  # noqa: E402
+from tests._tempdirs import make_temp_dir  # noqa: E402
 
 
 class BookOrderTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="ebook-order-"))
+        self.tmp = make_temp_dir(self, "ebook-order-")
         self.library = server.Library(self.tmp / "data")
-        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
         self.ids = []
         for index in range(3):
             path = self.tmp / f"book{index}.txt"

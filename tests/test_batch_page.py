@@ -7,7 +7,6 @@ import json
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import unittest
 import urllib.request
@@ -17,13 +16,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import server  # noqa: E402
+from tests._tempdirs import make_temp_dir  # noqa: E402
 
 
 class BatchPageTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="ebook-batch-"))
+        self.tmp = make_temp_dir(self, "ebook-batch-")
         self.library = server.Library(self.tmp / "data")
-        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
 
     def test_batch_page_contains_upload_voice_type_and_char_progress(self) -> None:
         html = self.library.batch_html().decode("utf-8")
