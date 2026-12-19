@@ -503,15 +503,23 @@
     padding:4px; border:1px solid var(--line); border-radius:10px; background:var(--card-soft);
   }
   .browse-book{
-    display:flex; flex-direction:column; gap:2px; padding:8px 10px; border-radius:8px;
-    border:1px solid transparent; background:var(--card); cursor:pointer;
-    text-align:left; align-items:stretch; min-width:0;
+    display:flex; flex-direction:column; gap:2px; border-radius:8px;
+    border:1px solid transparent; background:var(--card); min-width:0;
   }
   .browse-book:hover{ border-color:var(--line); }
   .browse-book.active{ border-color:color-mix(in srgb,var(--accent) 55%,var(--line)); background:var(--accent-soft); }
   .browse-book.has-download:not(.active){ border-color:color-mix(in srgb,var(--accent) 32%,var(--line)); }
+  .browse-book-main{
+    display:flex; flex-direction:column; gap:2px; padding:8px 10px; border:0;
+    background:transparent; color:inherit; font:inherit; cursor:pointer;
+    text-align:left; align-items:stretch; min-width:0; border-radius:8px;
+  }
   .browse-book strong{ font-size:12.5px; font-weight:600; line-height:1.35; white-space:normal; overflow-wrap:anywhere; }
   .browse-book .sub{ display:flex; gap:8px; flex-wrap:wrap; font-size:10.5px; color:var(--muted); }
+  .browse-book-dlall{
+    margin:0 8px 8px; padding:4px 8px; font-size:11px; line-height:1.35;
+    border-radius:6px; white-space:normal; text-align:left;
+  }
   .browse-book-hint{
     align-self:flex-start; margin-top:3px; padding:2px 8px; border-radius:20px;
     background:var(--accent-soft); color:var(--accent-deep);
@@ -2168,6 +2176,20 @@
         );
         await load(true);
         await loadRemoteStatus(true);
+        // 本地记录和电子书文件已经删除：清掉「查看朗读服务」里缓存的本地匹配，
+        // 这样服务端那本书会立刻变回「本地没有」，可以重新一键下载。
+        if (S.browse) {
+          if (String(S.browse.localBookId || '') === String(id)) S.browse.localBookId = '';
+          S.browse.books = [];
+          S.browse.localBooks = [];
+          S.browse.detail = null;
+          if ($('#browseDialog').open) await loadBrowseBooks();
+        }
+        if (S.voices && S.voices.book && String(S.voices.book.id) === String(id)) {
+          const voicesDialog = $('#voicesDialog');
+          if (voicesDialog && voicesDialog.open) voicesDialog.close();
+          S.voices = null;
+        }
       }
     } catch (err) {
       toast(err.message, true);
@@ -4324,11 +4346,12 @@
   function openBrowseDialog(service) {
     if (S.browse && S.browse.service &&
         String(S.browse.service.id) === String(service.id)) {
-      // 同一个服务：保留当前选中的书和勾选，直接重新打开并恢复后台任务列表。
+      // 同一个服务：保留当前选中的书和勾选，但必须重新拉取书单，
+      // 否则本地记录删除 / 下载后页面仍按旧状态认为「本地已有」，无法重新下载。
       $('#browseDialog').showModal();
       loadBrowseActiveTasks();
       scheduleBrowseTasksPoll();
-      if (S.browse.detail) loadBrowseDetail(true);
+      loadBrowseBooks(true);
       return;
     }
     S.browse = {
@@ -4342,6 +4365,7 @@
       selectedChapters: new Set(),
       search: '',
       loading: false,
+      downloadAllBusy: {},
       requestToken: 0
     };
     $('#browseTitle').textContent = '查看朗读服务 · ' + (service.name || service.url);
@@ -4371,7 +4395,7 @@
     loadBrowseBooks();
   }
 
-  async function loadBrowseBooks() {
+  async function loadBrowseBooks(preserveSelection) {
     const b = S.browse;
     if (!b) return;
     const token = ++b.requestToken;
@@ -4394,10 +4418,14 @@
         return;
       }
       $('#browseNote').textContent = '服务端共 ' + b.books.length + ' 本书。选择一本查看 AI 音色与章节，' +
-        '本地书库有内容 md5 匹配的书时可以直接下载。';
+        '本地书库有内容 md5 匹配的书时可以直接下载；本地没有的书可一键下载电子书和全部朗读数据。';
       renderBrowseBooks();
       if (b.books.length) {
-        await selectBrowseBook(b.books[0].book_id);
+        const current = b.books.find(row => row.book_id === b.bookId);
+        await selectBrowseBook(
+          current ? current.book_id : b.books[0].book_id,
+          !!preserveSelection && !!current
+        );
       } else {
         $('#browseBooks').innerHTML = '<div class="sync-empty">服务端还没有登记任何书</div>';
       }
@@ -4431,12 +4459,22 @@
       $('#browseBooks').innerHTML = '<div class="sync-empty">没有匹配的书</div>';
       return;
     }
-      $('#browseBooks').innerHTML = books.map(book => {
+    $('#browseBooks').innerHTML = books.map(book => {
       const candidates = book.local_candidates || [];
-      const localTag = candidates.length
-        ? '<span class="ok">本地：' + esc(candidates[0].name) +
-          (candidates[0].content_match ? '（内容 md5 匹配）' : '') + '</span>'
-        : '<span>本地无匹配书</span>';
+      const localMatched = book.local_matched === true ||
+        candidates.some(row => row.content_match);
+      const matchedRow = localMatched
+        ? (candidates.find(row => String(row.id) === String(book.local_book_id)) ||
+           candidates.find(row => row.content_match) || candidates[0])
+        : null;
+      const matchLabel = book.local_matched_by === 'book_id'
+        ? '（book_id 匹配）'
+        : (book.local_matched_by === 'md5' || (matchedRow && matchedRow.content_match))
+          ? '（内容 md5 匹配）' : '';
+      const localTag = localMatched
+        ? '<span class="ok">本地：' + esc((matchedRow && matchedRow.name) || '') +
+          matchLabel + '</span>'
+        : '<span>本地没有</span>';
       const dlChapters = Number(book.downloadable_chapters) || 0;
       let hint = '';
       if (dlChapters > 0) {
@@ -4457,19 +4495,29 @@
         hint = '<span class="browse-book-hint" title="' + esc(text) + '">⬇ ' +
           esc(text) + '</span>';
       }
-      return '<button type="button" class="browse-book' +
+      const busy = !!(b.downloadAllBusy && b.downloadAllBusy[book.book_id]);
+      return '<div class="browse-book' +
         (book.book_id === b.bookId ? ' active' : '') +
-        (dlChapters > 0 ? ' has-download' : '') + '" data-browse-book="' +
-        esc(book.book_id) + '" title="' + esc(book.name || book.book_id) + '">' +
-        '<strong>' + esc(book.name || book.book_id) + '</strong>' +
-        '<span class="sub"><span>' + (Number(book.total) || 0) + ' 章</span>' +
-          (book.updated_at ? '<span>' + esc(relTime(book.updated_at)) + '</span>' : '') +
-          localTag +
-        '</span>' + hint + '</button>';
+        (dlChapters > 0 ? ' has-download' : '') + '">' +
+        '<button type="button" class="browse-book-main" data-browse-book="' +
+          esc(book.book_id) + '" title="' + esc(book.name || book.book_id) + '">' +
+          '<strong>' + esc(book.name || book.book_id) + '</strong>' +
+          '<span class="sub"><span>' + (Number(book.total) || 0) + ' 章</span>' +
+            (book.updated_at ? '<span>' + esc(relTime(book.updated_at)) + '</span>' : '') +
+            localTag +
+          '</span>' + hint + '</button>' +
+        (!localMatched
+          ? '<button type="button" class="btn small primary browse-book-dlall" ' +
+            'data-browse-download-all="' + esc(book.book_id) + '"' +
+            (busy ? ' disabled' : '') +
+            ' title="下载电子书和对应的全部朗读数据到本地书库">' +
+            (busy ? '正在下载…' : '下载全部内容到本地服务') + '</button>'
+          : '') +
+        '</div>';
     }).join('');
   }
 
-  async function selectBrowseBook(bookId) {
+  async function selectBrowseBook(bookId, preserveSelection) {
     const b = S.browse;
     if (!b) return;
     const book = (b.books || []).find(row => row.book_id === bookId);
@@ -4486,7 +4534,7 @@
       candidates.find(row => row.identity_cached) ||
       candidates[0];
     b.localBookId = pick ? String(pick.id) : '';
-    await loadBrowseDetail();
+    await loadBrowseDetail(!!preserveSelection);
   }
 
   async function loadBrowseDetail(preserveSelection) {
@@ -4509,6 +4557,12 @@
       if (token !== b.requestToken) return;
       b.detail = data;
       b.localBooks = data.local_books || b.localBooks;
+      // 以服务端重新匹配的结果为准：本地记录被删除后旧 id 不能再沿用。
+      if (data.local && data.local.book_id && !data.local.error) {
+        b.localBookId = String(data.local.book_id);
+      } else if (!data.local || data.local.error) {
+        b.localBookId = '';
+      }
       b.loading = false;
       const chapters = data.chapters || [];
       const variants = (data.remote_book && data.remote_book.voices) || [];
@@ -4929,6 +4983,7 @@
     const dialogOpen = !!document.querySelector('#browseDialog[open]');
     const entries = Object.keys(S.browseTasks.jobs).map(id => S.browseTasks.jobs[id]);
     let refreshDetail = false;
+    let refreshBooks = false;
     for (const entry of entries) {
       if (!entry || !entry.job || !browseTaskActive(entry.job)) continue;
       try {
@@ -4951,6 +5006,7 @@
           if (S.browse && String(entry.bookId) === String(S.browse.localBookId)) {
             refreshDetail = true;
           }
+          if (entry.remoteBookId) refreshBooks = true;
         }
       } catch (e) {}
     }
@@ -4969,6 +5025,13 @@
     if (refreshDetail && S.browse && S.browse.detail) {
       try { await loadBrowseDetail(true); } catch (e) {}
       renderBrowseTasks();
+    }
+    if (refreshBooks) {
+      try { await load(true); } catch (e) {}
+      if (S.browse && document.querySelector('#browseDialog[open]')) {
+        try { await loadBrowseBooks(); } catch (e) {}
+        renderBrowseTasks();
+      }
     }
     if (document.querySelector('#browseDialog[open]')) {
       updateBrowseSelection();
@@ -5052,6 +5115,59 @@
       $('#browseError').hidden = false;
       $('#browseProgressText').textContent = '启动失败';
       toast('启动下载失败：' + err.message, true);
+    }
+  }
+
+  async function downloadAllFromBrowse(remoteBookId) {
+    const b = S.browse;
+    if (!b || !remoteBookId) return;
+    if (b.downloadAllBusy && b.downloadAllBusy[remoteBookId]) return;
+    const book = (b.books || []).find(row => row.book_id === remoteBookId);
+    const name = (book && book.name) || remoteBookId;
+    b.downloadAllBusy = b.downloadAllBusy || {};
+    b.downloadAllBusy[remoteBookId] = true;
+    renderBrowseBooks();
+    $('#browseError').hidden = true;
+    $('#browseProgressText').textContent = '正在下载电子书与朗读数据…';
+    $('#browseQueueHint').textContent = '';
+    $('#browseProgress').hidden = false;
+    try {
+      const res = await apiRaw(
+        '/api/library/services/' + encodeURIComponent(b.service.id) +
+        '/browse/' + encodeURIComponent(remoteBookId) + '/download-all',
+        'POST', {}
+      );
+      if (!res.ok) {
+        throw new Error((res.data && (res.data.error || res.data.message)) ||
+          (res.status + ' 请求失败'));
+      }
+      const data = res.data || {};
+      const localBookId = data.book && data.book.id;
+      const job = data.job;
+      if (data.local_books) b.localBooks = data.local_books;
+      if (localBookId) b.localBookId = String(localBookId);
+      if (job && job.id && localBookId) {
+        browseTrackJob(String(localBookId), name, job);
+        const entry = S.browseTasks.jobs[job.id];
+        if (entry) entry.remoteBookId = remoteBookId;
+        scheduleBrowseTasksPoll();
+        watchJob(String(localBookId), job.id);
+        toast(data.message || ('已下载《' + name + '》电子书，正在下载朗读数据'), false);
+      } else {
+        toast(data.message || ('已下载《' + name + '》电子书'), false);
+      }
+      try { await load(true); } catch (e) {}
+      if (S.browse && String(S.browse.service.id) === String(b.service.id)) {
+        await loadBrowseBooks();
+      }
+    } catch (err) {
+      $('#browseError').textContent = '下载失败：' + err.message;
+      $('#browseError').hidden = false;
+      $('#browseProgressText').textContent = '下载失败';
+      toast('下载失败：' + err.message, true);
+    } finally {
+      if (b.downloadAllBusy) delete b.downloadAllBusy[remoteBookId];
+      renderBrowseBooks();
     }
   }
 
@@ -5139,6 +5255,12 @@
     renderBrowseBooks();
   });
   $('#browseBooks').addEventListener('click', e => {
+    const dlAll = e.target.closest('[data-browse-download-all]');
+    if (dlAll) {
+      if (!S.browse) return;
+      downloadAllFromBrowse(dlAll.dataset.browseDownloadAll);
+      return;
+    }
     const btn = e.target.closest('[data-browse-book]');
     if (!btn || !S.browse) return;
     selectBrowseBook(btn.dataset.browseBook);

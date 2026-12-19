@@ -239,6 +239,10 @@ e_book/
   * 服务端同音色多版本（不同语速）时默认选已生成章节最多的一版，并显示 `variant_id`。
 * **浏览朗读服务端**：「朗读服务」页签每张服务卡片有「查看」，可不依赖本地书浏览服务端书籍、音色和逐章覆盖；
   「下载到本地」按章节 md5 对齐后下载，「仅下载」不触发合成，「删除所选」只删本地所选。
+  服务端书单按 `book_id`（`bk_<book_md5>`，与本地内容指纹一致）判断是否已在本地；
+  本地没有的书会在书卡上显示「下载全部内容到本地服务」按钮：一键从朗读服务下载电子书正文
+  （`GET /api/v1/reader/books/{book_id}/ebook`）保存到 `data/books/` 并登记书库，再把服务端
+  已有的全部音色朗读数据下载到本地（只下载已有数据，不触发合成）；服务端没有朗读数据时只下载电子书。
   左侧书单会把本地还缺语料的书排在前面，并在书卡上显示可下载章数、预计音频时长和需要下载的数据量（MB）。
   「仅下载」和不需要合成的「下载所选」可以同时提交多本书并行下载；需要合成语料的任务一次只跑一个，
   后提交的任务进入排队等待，对话框底部「下载中」列表和提示里会显示排队顺序与进度。
@@ -341,7 +345,7 @@ e_book/
 | 旧同步接口 | `GET .../readaloud/sync/preview`、`POST .../readaloud/sync`、`GET .../sync/status`、`POST .../sync/cancel`、`POST .../sync/pause`、`POST .../sync/resume` |
 | 压缩 | `GET .../readaloud/compact/preview?format=opus`、`POST .../readaloud/compact` |
 | 朗读服务管理 | `GET/POST /api/library/services`、`PUT/DELETE .../services/<id>`、`POST .../services/<id>/probe`、`POST /api/library/services/touch` |
-| 浏览服务端 | `GET .../services/<id>/browse`、`GET .../services/<id>/browse/<book_id>?local_book_id=…&voice=…` |
+| 浏览服务端 | `GET .../services/<id>/browse`、`GET .../services/<id>/browse/<book_id>?local_book_id=…&voice=…`、`POST .../services/<id>/browse/<book_id>/download-all` |
 | 合成统计 | `GET /api/library/synth-stats?service_id=…&limit=5`、`GET /api/library/remote-availability?refresh=1` |
 | 进度 / 书签 | `GET/POST /api/library/progress`、`DELETE .../progress/<key>`、`GET/POST /api/library/bookmarks`、`DELETE .../bookmarks/<key>/<id>`、`GET/POST .../books/<id>/bookmarks` |
 | 设置 / 导入导出 | `GET/PUT /api/library/settings`、`POST /api/library/open-data`、`GET /api/library/export?full=0｜1`、`POST /api/library/import?mode=merge｜replace` |
@@ -432,6 +436,9 @@ curl -s -H 'Range: bytes=0-99' -D - -o /dev/null "http://127.0.0.1:8000/api/libr
 
 ## 8. 版本
 
+* `1.7.0`：管理页「查看朗读服务」按 `book_id` 判断本地是否有书；服务端独有的书新增
+  「下载全部内容到本地服务」一键下载电子书与全部已有朗读数据（不触发合成）。
+  新增 `POST /api/library/services/<id>/browse/<book_id>/download-all`。
 * `1.6.0`（2026-12-15）：管理页新增「压缩历史数据」（只能向更小格式压缩，已符合时不创建任务）；阅读器
   「压缩历史数据…」先选格式再压缩；无系统 ffmpeg 时自动使用 `imageio-ffmpeg`，也可用 `EBOOK_FFMPEG` 指定。
 * `1.5.0`（2026-12-14）：默认监听 `0.0.0.0`；加入书架时立即计算内容 md5 / 后台补算；电子书不可访问时从缓存恢复；

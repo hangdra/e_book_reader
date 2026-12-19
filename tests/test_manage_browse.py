@@ -22,6 +22,15 @@ class ManageBrowseTests(unittest.TestCase):
         self.assertNotIn("下载到本地 <select", html)
         self.assertIn("本地书库有内容 md5 匹配的书时可以直接下载", html)
 
+    def test_browse_refreshes_local_match_after_delete(self) -> None:
+        html = (ROOT / "web" / "manage.html").read_text(encoding="utf-8")
+        # 重新打开同一服务的「查看朗读服务」时必须重新拉书单，不能沿用旧本地匹配
+        self.assertIn("loadBrowseBooks(true);", html)
+        self.assertIn("loadBrowseDetail(!!preserveSelection)", html)
+        # 删除本地记录后清空缓存的本地匹配
+        self.assertIn("S.browse.books = [];", html)
+        self.assertIn("S.browse.localBooks = [];", html)
+
     def test_browse_downloads_can_run_concurrently_and_show_queue(self) -> None:
         html = (ROOT / "web" / "manage.html").read_text(encoding="utf-8")
         self.assertIn('id="browseTasks"', html)
@@ -41,7 +50,7 @@ class ManageBrowseTests(unittest.TestCase):
 'use strict';
 const fs = require('fs');
 const html = fs.readFileSync(process.argv[2], 'utf8');
-const start = html.indexOf('async function selectBrowseBook(bookId) {');
+const start = html.indexOf('async function selectBrowseBook(');
 const end = html.indexOf('async function loadBrowseDetail(', start);
 if (start < 0 || end < 0) throw new Error('missing selectBrowseBook');
 const src = html.slice(start, end);

@@ -21,6 +21,7 @@ import sys
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -203,6 +204,102 @@ class EbookLibraryEndToEndTests(unittest.TestCase):
         return json.loads((target / "index.json").read_text(encoding="utf-8"))
 
     # ---- 主流程 ----------------------------------------------------------
+    def test_download_all_from_remote_service(self) -> None:
+        """本地没有的书：一键下载电子书 + 服务端全部已有朗读数据。"""
+        text = (
+            "第一章 远程独有\n"
+            "这是只有朗读服务端才有的电子书。\n"
+            "第二章 结尾\n"
+            "故事结束。\n"
+        )
+        # 指向测试用的 novel-tts，并把这本书上传到朗读服务
+        status, body = self.api("GET", "/api/library/services")
+        self.assertEqual(status, 200, body)
+        service = body["services"][0]
+        status, body = self.api(
+            "PUT",
+            f"/api/library/services/{service['id']}",
+            {"url": self.tts_base, "name": "测试朗读服务", "is_default": True},
+        )
+        self.assertEqual(status, 200, body)
+        req = urllib.request.Request(
+            self.tts_base + "/api/v1/reader/import?filename="
+            + urllib.parse.quote("远程独有书.txt"),
+            data=text.encode("utf-8"),
+            headers={"Content-Type": "application/octet-stream"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            imported = json.loads(resp.read().decode("utf-8"))
+        remote_id = imported["book_id"]
+        remote_md5 = imported["md5"]
+
+        # 用 mock 引擎生成第一个音色的一章，供一键下载
+        status, voices_body = self.tts_api("GET", "/api/v1/voices")
+        self.assertEqual(status, 200, voices_body)
+        voice_id = voices_body["voices"][0]["voice_id"]
+        status, started = self.tts_api(
+            "POST",
+            f"/api/v1/reader/books/{remote_id}/job",
+            {"chapters": [0], "voice_id": voice_id, "engine": "mock"},
+        )
+        self.assertEqual(status, 200, started)
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            status, remote_status = self.tts_api(
+                "GET", f"/api/v1/reader/books/{remote_id}/status"
+            )
+            self.assertEqual(status, 200, remote_status)
+            job = remote_status.get("job") or {}
+            if job.get("status") not in ("running", "queued", None):
+                break
+            time.sleep(0.3)
+        else:
+            self.fail("朗读服务合成任务超时")
+
+        # 管理页浏览服务端书单：本地没有 → 标记为未匹配
+        status, browse = self.api(
+            "GET", f"/api/library/services/{service['id']}/browse"
+        )
+        self.assertEqual(status, 200, browse)
+        row = next(item for item in browse["books"] if item["book_id"] == remote_id)
+        self.assertFalse(row["local_matched"], row)
+        self.assertEqual(row["local_book_id"], "")
+
+        # 一键下载电子书 + 全部朗读数据
+        status, result = self.api(
+            "POST",
+            f"/api/library/services/{service['id']}/browse/{remote_id}/download-all",
+            {},
+        )
+        self.assertEqual(status, 202, result)
+        self.assertEqual(result["remote_book"]["book_id"], remote_id)
+        local_book_id = result["book"]["id"]
+        self.assertTrue(result["book"]["book_exists"])
+        self.assertTrue(result["job"]["id"])
+        job = self.wait_sync_job(local_book_id, result["job"]["id"])
+        self.assertEqual(job["status"], "done", job)
+        status, local = self.api(
+            "GET", f"/api/library/books/{local_book_id}/readaloud/voices"
+        )
+        self.assertEqual(status, 200, local)
+        self.assertGreaterEqual(len(local["voices"]), 1, local)
+        self.assertEqual(local["voices"][0]["chapters"], 1)
+        status, identity = self.api(
+            "GET", f"/api/library/books/{local_book_id}/identity"
+        )
+        self.assertEqual(status, 200, identity)
+        self.assertEqual(identity["identity"]["book_md5"], remote_md5)
+        self.assertEqual(identity["book_id_candidate"], remote_id)
+        # 再次浏览：按 book_id 匹配到本地书，不再显示下载按钮所需的状态
+        status, browse2 = self.api(
+            "GET", f"/api/library/services/{service['id']}/browse"
+        )
+        row2 = next(item for item in browse2["books"] if item["book_id"] == remote_id)
+        self.assertTrue(row2["local_matched"], row2)
+        self.assertEqual(row2["local_book_id"], local_book_id)
+        self.assertEqual(row2["local_matched_by"], "book_id")
+
     def test_md5_discover_synth_and_multi_voice_download(self) -> None:
         text = (
             "第一卷 起\n"

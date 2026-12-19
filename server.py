@@ -58,7 +58,7 @@ from urllib.request import Request, urlopen
 import bookid
 
 APP_ID = "ebook-library"
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.7.0"
 ROOT = Path(__file__).resolve().parent
 DEFAULT_PORT = 8000
 # 默认监听所有网卡：同一局域网里的手机 / 平板 / 另一台电脑可以直接打开阅读器和管理页。
@@ -4230,12 +4230,16 @@ class Library:
                     continue
                 public = self._book_public(book, {})
                 identity = self._cached_identity(book)
+                book_md5 = str(identity.get("book_md5") or "")
                 out.append(
                     {
                         "id": public["id"],
                         "name": public["name"],
                         "book_exists": public["book_exists"],
-                        "book_md5": str(identity.get("book_md5") or ""),
+                        "book_md5": book_md5,
+                        "book_id_candidate": (
+                            bookid.book_id_from_md5(book_md5) if book_md5 else ""
+                        ),
                         "file_md5": str(identity.get("file_md5") or ""),
                         "text_md5": str(identity.get("text_md5") or ""),
                         "chapters": len(identity.get("chapters") or []),
@@ -4448,6 +4452,7 @@ class Library:
         for book in remote_books:
             name = str(book.get("name") or "").strip()
             key = normalize_book_name(name)
+            remote_id = str(book.get("book_id") or "")
             matches = []
             seen_ids: set[str] = set()
             remote_md5 = str(book.get("md5") or "")
@@ -4460,6 +4465,8 @@ class Library:
                     reason = "name"
                 elif key and normalize_book_name(local_name) == key:
                     reason = "normalized"
+                elif remote_id and str(row.get("book_id_candidate") or "") == remote_id:
+                    reason = "book_id"
                 elif remote_md5 and row.get("book_md5") == remote_md5:
                     reason = "md5"
                 elif remote_file_md5 and row.get("file_md5") == remote_file_md5:
@@ -4469,7 +4476,8 @@ class Library:
                 if reason and row.get("id") not in seen_ids:
                     seen_ids.add(row.get("id"))
                     content_match = bool(
-                        (remote_md5 and row.get("book_md5") == remote_md5)
+                        (remote_id and str(row.get("book_id_candidate") or "") == remote_id)
+                        or (remote_md5 and row.get("book_md5") == remote_md5)
                         or (remote_file_md5 and row.get("file_md5") == remote_file_md5)
                         or (remote_text_md5 and row.get("text_md5") == remote_text_md5)
                     )
@@ -4485,6 +4493,28 @@ class Library:
                 )
             )
             book["local_candidates"] = matches[:5]
+            local_match = next(
+                (
+                    row for row in matches
+                    if remote_id
+                    and str(row.get("book_id_candidate") or "") == remote_id
+                ),
+                None,
+            )
+            local_matched_by = "book_id" if local_match else ""
+            if local_match is None:
+                local_match = next(
+                    (
+                        row for row in matches
+                        if remote_md5 and row.get("book_md5") == remote_md5
+                    ),
+                    None,
+                )
+                if local_match is not None:
+                    local_matched_by = "md5"
+            book["local_matched"] = bool(local_match)
+            book["local_matched_by"] = local_matched_by
+            book["local_book_id"] = str((local_match or {}).get("id") or "")
             book.update({
                 "downloadable_chapters": 0,
                 "downloadable_cells": 0,
@@ -4856,13 +4886,258 @@ class Library:
                     remote_book.get("text_md5") or "",
                 )
             except ApiError as exc:
-                local = {"error": str(exc), "book_id": local_book_id}
+                if exc.status != 404:
+                    local = {"error": str(exc), "book_id": local_book_id}
+                # 404 说明本地记录刚被删除 / 前端还拿着旧 id：
+                # 下面按 book_id / 内容 md5 重新匹配，避免一直报错而无法重新下载。
+        if local is None:
+            matched = self._find_local_book_for_remote(
+                remote_book_id, remote_book.get("md5") or ""
+            )
+            if matched is not None:
+                try:
+                    local = self._map_local_for_remote(
+                        str(matched.get("id") or ""),
+                        chapters,
+                        remote_book["md5"],
+                        remote_book.get("file_md5") or "",
+                        remote_book.get("text_md5") or "",
+                    )
+                except ApiError as exc:
+                    if exc.status != 404:
+                        local = {
+                            "error": str(exc),
+                            "book_id": str(matched.get("id") or ""),
+                        }
         return {
             "service": self._service_public(service),
             "remote_book": remote_book,
             "chapters": chapters,
             "local": local,
             "local_books": self.local_books_brief(),
+        }
+
+    def _find_local_book_for_remote(self, remote_book_id: str,
+                                    remote_md5: str = "") -> dict | None:
+        """按 book_id（bk_<book_md5>）或整书内容 md5 找本地已收录的书。"""
+        remote_book_id = str(remote_book_id or "").strip()
+        remote_md5 = str(remote_md5 or "").strip().lower()
+        with self.lock:
+            doc = read_json_file(self.books_file, {"version": 1, "books": []})
+            books = [
+                copy.deepcopy(book)
+                for book in (doc.get("books") or [])
+                if isinstance(book, dict)
+            ]
+        fallback = None
+        for book in books:
+            identity = self._cached_identity(book)
+            if not identity:
+                try:
+                    identity, _error = self.identity_for_book(book)
+                except Exception:  # noqa: BLE001
+                    identity = {}
+            if not identity:
+                continue
+            candidate = str(identity.get("book_id_candidate") or "")
+            if remote_book_id and candidate == remote_book_id:
+                return book
+            if (
+                fallback is None
+                and remote_md5
+                and str(identity.get("book_md5") or "").strip().lower() == remote_md5
+            ):
+                fallback = book
+        return fallback
+
+    def _save_downloaded_ebook(self, name: str, raw: bytes) -> Path:
+        safe = safe_filename(name, "book") + ".txt"
+        target = self.books_dir / safe
+        counter = 1
+        while target.exists():
+            try:
+                if target.read_bytes() == raw:
+                    return target
+            except OSError:
+                pass
+            target = self.books_dir / (
+                f"{safe_filename(Path(safe).stem)}-{counter}.txt"
+            )
+            counter += 1
+        atomic_write_bytes(target, raw)
+        try:
+            os.chmod(target, 0o644)
+        except OSError:
+            pass
+        return target
+
+    def download_all_from_service(self, service_id: str,
+                                  remote_book_id: str) -> dict:
+        """把朗读服务端的一本书（电子书 + 全部已有朗读数据）下载到本地书库。
+
+        电子书通过朗读服务的 ``GET /api/v1/reader/books/{book_id}/ebook`` 取回；
+        本地按 ``book_id`` / 内容 md5 复用已有记录，否则保存到 ``data/books``
+        并登记。随后为服务端所有已有数据的音色创建仅下载同步任务（不触发合成），
+        没有朗读数据时只下载电子书。
+        """
+        service = self._service_raw(service_id)
+        base = normalize_service_url(service.get("url"))
+        remote_book_id = str(remote_book_id or "").strip()
+        if not remote_book_id:
+            raise ApiError(400, "缺少服务端书籍 id")
+        rid = quote(remote_book_id, safe="")
+        status = self._tts_get_json(base, f"/api/v1/reader/books/{rid}/status")
+        remote_name = clean_text(status.get("name"), 300) or remote_book_id
+        remote_md5 = str(status.get("md5") or "").strip().lower()
+
+        book = self._find_local_book_for_remote(remote_book_id, remote_md5)
+        reused = book is not None
+        if book is None:
+            raw, _headers = self._tts_get_bytes(
+                base,
+                f"/api/v1/reader/books/{rid}/ebook",
+                timeout=TTS_AUDIO_TIMEOUT,
+                limit=MAX_UPLOAD_BODY,
+            )
+            if not raw:
+                raise ApiError(502, "朗读服务返回的电子书内容为空")
+            text = bookid.decode_book_bytes(raw)
+            built = bookid.book_identity_for(
+                text, remote_name, bookid.md5_hex(raw)
+            )
+            built_md5 = str(built["summary"].get("book_md5") or "")
+            if remote_md5 and built_md5 != remote_md5:
+                raise ApiError(
+                    502,
+                    "下载的电子书内容指纹与服务端 md5 不一致，无法对齐朗读数据",
+                )
+            matched, _matched_by = self.find_matching_book(built["summary"])
+            if matched is not None:
+                book = matched
+                reused = True
+            else:
+                target = self._save_downloaded_ebook(remote_name, raw)
+                try:
+                    added = self.add_book({
+                        "name": remote_name,
+                        "book_path": self.store_path(target),
+                        "audio_dir": "",
+                    })
+                except Exception:
+                    try:
+                        if not any(
+                            self.resolve_user_path(row.get("book_path")) == target
+                            for row in (read_json_file(
+                                self.books_file, {"version": 1, "books": []}
+                            ).get("books") or [])
+                            if isinstance(row, dict)
+                        ):
+                            target.unlink(missing_ok=True)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    raise
+                book = self.get_book_raw(str((added.get("book") or {}).get("id") or ""))
+
+        local_book_id = str(book.get("id") or "")
+        if not local_book_id:
+            raise ApiError(500, "下载电子书后没有生成本地书籍记录")
+        self._remember_remote_book(
+            book, base,
+            {"book_id": remote_book_id, "md5": remote_md5},
+        )
+        identity, identity_error = self.identity_for_book(book)
+        if not identity.get("book_md5"):
+            raise ApiError(
+                400,
+                identity_error
+                or "电子书已经下载，但无法计算内容 md5（请检查书籍路径）",
+            )
+
+        raw_status_voices = status.get("voices")
+        if isinstance(raw_status_voices, list):
+            variants = [
+                row for row in raw_status_voices if isinstance(row, dict)
+            ]
+        else:
+            variants = self._remote_book_voices(base, remote_book_id)
+        if not variants and (status.get("voice_id") or status.get("voice_name")):
+            variants = [{
+                "variant_id": str(status.get("variant_id") or ""),
+                "voice_id": str(status.get("voice_id") or ""),
+                "voice_name": str(status.get("voice_name") or ""),
+                "done_chapters": as_int(status.get("done_chapters"), 0),
+                "chunks_done": 0,
+            }]
+        # 同一音色（voice_id）在服务端可能有多个语速版本；本地语料目录按 voice_id
+        # 组织，只同步已生成数据最多的那一版，避免 start_voices_sync 判重报错。
+        picked_variants: dict[str, tuple[tuple[int, int, str], dict]] = {}
+        for row in variants:
+            voice_id = str(row.get("voice_id") or "").strip()
+            variant_id = str(row.get("variant_id") or "").strip()
+            if not voice_id and not variant_id:
+                continue
+            if (
+                as_int(row.get("done_chapters"), 0) <= 0
+                and as_int(row.get("chunks_done"), 0) <= 0
+                and not bool(row.get("ready"))
+            ):
+                continue
+            entry = {
+                "voice_id": voice_id,
+                "variant_id": variant_id,
+                "voice_name": str(row.get("voice_name") or ""),
+            }
+            key = voice_id or variant_id
+            score = (
+                as_int(row.get("done_chapters"), 0),
+                as_int(row.get("chunks_done"), 0),
+                str(row.get("updated_at") or ""),
+            )
+            current = picked_variants.get(key)
+            if current is None or score > current[0]:
+                picked_variants[key] = (score, entry)
+        voices_payload = [item[1] for item in picked_variants.values()]
+
+        job = None
+        sync_message = ""
+        if voices_payload:
+            try:
+                started = self.start_voices_sync(local_book_id, {
+                    "service_id": str(service.get("id") or service_id),
+                    "mode": "missing",
+                    "download_only": True,
+                    "confirm_synth": False,
+                    "voices": voices_payload,
+                })
+                job = started.get("job")
+            except ApiError as exc:
+                if exc.status == 400:
+                    sync_message = exc.message
+                else:
+                    raise
+        else:
+            sync_message = "服务端没有已有朗读数据，只下载了电子书"
+
+        message = (
+            f"已下载电子书《{remote_name}》"
+            + ("（本地已有同内容书籍，已复用）" if reused else "")
+        )
+        if job:
+            message += "，正在下载对应朗读数据"
+        elif sync_message:
+            message += f"；{sync_message}"
+        return {
+            "book": self.get_book_public(local_book_id),
+            "reused": reused,
+            "job": job,
+            "voices": voices_payload,
+            "remote_book": {
+                "book_id": remote_book_id,
+                "name": remote_name,
+                "md5": remote_md5,
+            },
+            "local_books": self.local_books_brief(),
+            "message": message,
         }
 
     def _remote_books(self, base: str) -> list[dict]:
@@ -8855,6 +9130,22 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/api/library/services/") and path.endswith("/probe"):
                 service_id = path[len("/api/library/services/"):-len("/probe")].strip("/")
                 self._send_json(self.library.probe_service(unquote(service_id)))
+                return
+            if path.startswith("/api/library/services/") and path.endswith("/download-all"):
+                tail = path[
+                    len("/api/library/services/"):-len("/download-all")
+                ].strip("/")
+                if "/browse/" not in tail:
+                    raise ApiError(404, "接口不存在")
+                service_id, remote_book_id = tail.split("/browse/", 1)
+                if self.headers.get("Content-Length") is not None:
+                    self._read_json()
+                self._send_json(
+                    self.library.download_all_from_service(
+                        unquote(service_id), unquote(remote_book_id)
+                    ),
+                    202,
+                )
                 return
             if path == "/api/library/progress":
                 payload = self._read_json()
